@@ -1,0 +1,7 @@
+{
+  "semi": false,
+  "trailingComma": "es5",
+  "sortImports": { "newlinesBetween": true },
+  "printWidth": 120,
+  "ignorePatterns": ["src/guest/**", "pnpm-lock.yaml", "**/target/**", "**/*.md", "dist/**"]
+}

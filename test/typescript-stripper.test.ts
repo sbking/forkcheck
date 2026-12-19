@@ -1,0 +1,449 @@
+import { assert, describe, layer } from "@effect/vitest"
+import { Effect, Predicate, Schema } from "effect"
+
+import { ForkScriptVm } from "../src/runtime/forkscript-vm.ts"
+import { TypeScriptStripper } from "../src/runtime/typescript-stripper.ts"
+import { failureOf } from "./failure-of.ts"
+
+const InstrumentedRun = Schema.Struct({ log: Schema.Array(Schema.Unknown), result: Schema.Unknown })
+
+const decodeInstrumentedRun = Schema.decodeUnknownEffect(InstrumentedRun)
+
+const CALL_LINE = /__at\((?<line>\d+)\)/u
+
+const runFactory = (factorySource: string, argument: string) =>
+  Effect.gen(function* executeFactory() {
+    const vm = yield* ForkScriptVm
+
+    return yield* vm.execute(`const entry = (${factorySource})();\nreturn entry(${argument})`)
+  })
+
+layer(TypeScriptStripper.layer)("TypeScriptStripper", (it) => {
+  it.effect("strips types, keeps modern syntax and line numbers", () =>
+    Effect.gen(function* stripsTypesKeepsModern() {
+      const stripper = yield* TypeScriptStripper
+
+      const source = [
+        "type Pair = readonly [number, number]",
+        "interface Box { readonly value?: number }",
+        "const box: Box = { value: 2 }",
+        "const pair = [1, box.value ?? 0] as Pair satisfies Pair",
+        "class Counter { #count: number = 0; tick(): number { return ++this.#count } }",
+        "export const total = pair[0]! + pair[1]",
+      ].join("\n")
+
+      const js = yield* stripper.strip(source)
+      assert.strictEqual(js.split("\n").length, source.split("\n").length)
+      assert.include(js, "box.value ?? 0")
+      assert.include(js, "#count = 0")
+      assert.notInclude(js, "interface")
+      assert.notInclude(js, "satisfies")
+    })
+  )
+
+  it.effect("reports syntax errors with the source location", () =>
+    Effect.gen(function* reportsSyntaxErrorsWith() {
+      const stripper = yield* TypeScriptStripper
+      const error = yield* failureOf(stripper.strip("const ok = 1\nconst = 2"))
+      assert.strictEqual(error._tag, "ModelSyntaxError")
+      assert.strictEqual(error.location?.line, 2)
+    })
+  )
+
+  it.effect("rejects runtime imports but allows type-only ones", () =>
+    Effect.gen(function* rejectsRuntimeImportsBut() {
+      const stripper = yield* TypeScriptStripper
+
+      const typeOnly = yield* stripper.modelFactory(
+        "import type { CheckAPI } from 'forkcheck'\n" +
+          "import { type Other } from './other.ts'\n" +
+          "export default function model(m: CheckAPI, o?: Other) { return [m, o] }"
+      )
+
+      assert.strictEqual(typeOnly.entryName, "model")
+      assert.notInclude(typeOnly.source, "import")
+
+      const runtime = yield* failureOf(
+        stripper.modelFactory(
+          "// header\nimport { readFile } from 'node:fs'\nexport default function model() { return readFile }"
+        )
+      )
+
+      assert.strictEqual(runtime._tag, "UnsupportedImportError")
+      assert.strictEqual(
+        Predicate.isTagged(runtime, "UnsupportedImportError") ? runtime.specifier : undefined,
+        "node:fs"
+      )
+      assert.strictEqual(Predicate.isTagged(runtime, "UnsupportedImportError") ? runtime.location.line : undefined, 2)
+
+      const reexport = yield* failureOf(stripper.modelFactory("export * from './a.ts'\nexport function model() {}"))
+      assert.strictEqual(reexport._tag, "UnsupportedImportError")
+    })
+  )
+
+  it.effect("erases annotated type-only bindings but keeps empty and side-effect imports as runtime requests", () =>
+    Effect.gen(function* inlineTypes() {
+      const stripper = yield* TypeScriptStripper
+
+      const factory = yield* stripper.modelFactory(
+        [
+          'import { /* types only */ type CheckAPI } from "forkcheck"',
+          "export {",
+          "  type Token",
+          '} from "types"',
+          'const namespace = "module"',
+          "export default function model(check: CheckAPI) { return namespace }",
+        ].join("\n")
+      )
+
+      assert.notInclude(factory.source, 'forkcheck"')
+      assert.notInclude(factory.source, "from")
+      assert.strictEqual(factory.entryName, "model")
+
+      for (const request of [
+        'import "node:fs"',
+        'import {} from "zod"',
+        'import module from "postgres"',
+        'export * from "lodash"',
+        'const later = () => import("./async.ts")',
+        'const req = require("node:fs")',
+      ]) {
+        const denied = yield* failureOf(stripper.modelFactory(`${request}\nexport default () => 1`))
+        assert.strictEqual(denied._tag, "UnsupportedImportError", request)
+        assert.include(denied.message, "static relative imports", request)
+        assert.include(denied.message, "check.maybe()", request)
+      }
+    })
+  )
+
+  it.effect("requires a default export or export function model", () =>
+    Effect.gen(function* requiresADefaultExport() {
+      const stripper = yield* TypeScriptStripper
+      const missing = yield* failureOf(stripper.modelFactory("export const helper = 1\nfunction model() {}"))
+      assert.strictEqual(missing._tag, "MissingModelExportError")
+      const syntax = yield* failureOf(stripper.modelFactory("export default function (m) {"))
+      assert.strictEqual(syntax._tag, "ModelSyntaxError")
+    })
+  )
+
+  it.effect("compiles every export shape into a factory the VM can run", () =>
+    Effect.gen(function* compilesEveryExportForm() {
+      const stripper = yield* TypeScriptStripper
+
+      const cases: readonly (readonly [string, string])[] = [
+        ["export default function named(n: number): number { return n + 1 }", "named"],
+        ["export default function (n: number) { return n + 1 }\n(1)", "__forkcheckModel"],
+        ["export default (n: number) => n + 1", "__forkcheckModel"],
+        ["export const offset = 1\nexport function model(n: number) { return n + offset }", "model"],
+        ["const run = (n: number) => n + 1\nexport { run as default }", "run"],
+        ["function impl(n: number) { return n + 1 }\nexport { impl as model }", "impl"],
+        [
+          "export function model(n: number) { return n }\nexport default function preferred(n: number) { return n + 1 }",
+          "preferred",
+        ],
+        ["const __forkcheckModel = 0\nexport default (n: number) => n + 1 + __forkcheckModel", "__forkcheckModel_"],
+        ["let run = (n: number) => n + 1; export default run; run = () => 0", "__forkcheckModel"],
+        ["let run = (n: number) => n + 1\nexport default run\nrun = () => 0", "__forkcheckModel"],
+      ]
+
+      for (const [source, entryName] of cases) {
+        const factory = yield* stripper.modelFactory(source)
+        assert.strictEqual(factory.entryName, entryName, source)
+        assert.strictEqual(factory.lineOffset, 1)
+        const value = yield* runFactory(factory.source, "41").pipe(Effect.provide(ForkScriptVm.layer))
+        assert.strictEqual(value, 42, source)
+      }
+    })
+  )
+
+  describe("call-site instrumentation", () => {
+    const hook = { hook: "__at", methods: ["spawn", "yield", "step", "choose", "maybe", "assert"] }
+
+    const fakeApi = `(() => {
+      const log = []
+      const methods = {
+        spawn(line, name, body) { log.push(["spawn", line, name]); body() },
+        yield(line, event) { log.push(["yield", line, event === undefined ? null : event]) },
+        step(line, event) { log.push(["step", line, event]) },
+        choose(line, label, options) { log.push(["choose", line, label]); return options[options.length - 1] },
+        maybe(line, label) { log.push(["maybe", line, label]); return true },
+        assert(line, condition, message) { log.push(["assert", line, condition]); if (!condition) throw new Error(message) }
+      }
+      const bind = (line) => {
+        const bound = { __at: bind, log }
+        for (const name of Object.keys(methods)) bound[name] = (...args) => methods[name](line, ...args)
+        return bound
+      }
+      return bind(0)
+    })()`
+
+    const runInstrumented = (source: string) =>
+      Effect.gen(function* executeInstrumented() {
+        const stripper = yield* TypeScriptStripper
+        const factory = yield* stripper.modelFactory(source, { callSiteHook: hook })
+        const vm = yield* ForkScriptVm
+
+        const run = yield* vm.execute(
+          `const entry = (${factory.source})();\nconst api = ${fakeApi};\nconst result = entry(api);\n` +
+            "return { log: api.log, result: result === undefined ? null : result }"
+        )
+
+        const value = yield* decodeInstrumentedRun(run).pipe(Effect.orDie)
+
+        return { factory, value }
+      }).pipe(Effect.provide(ForkScriptVm.layer))
+
+    it.effect("tags each API call with its own line, nested calls included, keeping every line in place", () =>
+      Effect.gen(function* tagsEachApiCall() {
+        const source = [
+          "import type { CheckAPI } from 'forkcheck'",
+          "export default function model(m: CheckAPI) {",
+          "  const pick: number = m.choose('n', [[1], [2]])[0] ?? m.choose('n', [[3]])[0]",
+          "  m.spawn('a', () => {",
+          `    m.yield(\`first \${pick}\`)`,
+          "    if (m.maybe('again')) m.yield()",
+          "  })",
+          "  const ok = !m.maybe('flip') ? 1 : 2",
+          "  const notApi = { assert: (c: boolean) => c }; notApi.assert(true)",
+          "  m.assert(ok === 2, 'precedence')",
+          "  return pick",
+          "}",
+        ].join("\n")
+
+        const { factory, value } = yield* runInstrumented(source)
+        const lines = factory.source.split("\n")
+        assert.strictEqual(lines.length, source.split("\n").length + 3)
+        assert.include(lines[3], "m.__at(3).choose('n', [[1], [2]])[0] ?? m.__at(3).choose('n', [[3]])[0]")
+        assert.include(lines[5], `m.__at(5).yield(\`first \${pick}\`)`)
+        assert.include(lines[6], "if (m.__at(6).maybe('again')) m.__at(6).yield()")
+        assert.include(lines[8], "!m.__at(8).maybe('flip')")
+        assert.include(lines[9], "notApi.assert(true)")
+        assert.notInclude(lines[9], "__at")
+        assert.deepStrictEqual(value.log, [
+          ["choose", 3, "n"],
+          ["spawn", 4, "a"],
+          ["yield", 5, "first 2"],
+          ["maybe", 6, "again"],
+          ["yield", 6, null],
+          ["maybe", 8, "flip"],
+          ["assert", 10, true],
+        ])
+        assert.strictEqual(value.result, 2)
+        const stripper = yield* TypeScriptStripper
+        const plainLines = (yield* stripper.modelFactory(source)).source.split("\n")
+        assert.deepStrictEqual(
+          factory.insertions?.map(({ line }) => line),
+          [3, 3, 4, 5, 6, 6, 8, 10]
+        )
+
+        for (const { column, length, line } of factory.insertions ?? []) {
+          assert.strictEqual((plainLines[line] ?? "").slice(column - 1, column + 1), "m.")
+          assert.strictEqual(length, `.__at(${line})`.length)
+        }
+      })
+    )
+
+    it.effect("keeps automatic semicolon insertion, helpers that close over the API, and other receivers intact", () =>
+      Effect.gen(function* keepsAutomaticSemicolonInsertion() {
+        const source = [
+          "export default (api) => {",
+          "  const other = { yield: () => 'other' }",
+          "  const first = 1",
+          "  api.step('no semicolon above')",
+          "  function helper() { return api.maybe('in helper') }",
+          "  const computed = api['step']",
+          "  computed('computed call')",
+          "  api['step']('second')",
+          "  return [first, helper(), other.yield(), typeof computed]",
+          "}",
+        ].join("\n")
+
+        const { factory, value } = yield* runInstrumented(source)
+        assert.include(factory.source, "  api.__at(4).step('no semicolon above')")
+        assert.include(factory.source, "other.yield()")
+        assert.include(factory.source, "api['step']")
+        assert.notInclude(factory.source, "__at(8)")
+        assert.deepStrictEqual(value.log, [
+          ["step", 4, "no semicolon above"],
+          ["step", 0, "computed call"],
+          ["step", 0, "second"],
+          ["maybe", 5, "in helper"],
+        ])
+        assert.deepStrictEqual(value.result, [1, true, "other", "function"])
+      })
+    )
+
+    it.effect("gives each call of a nested, multiline call its own line", () =>
+      Effect.gen(function* givesEachCallOf() {
+        const source = [
+          "export default function model(m) {",
+          "  m.assert(",
+          "    m.maybe('ok'),",
+          "    'failed'",
+          "  )",
+          "  m",
+          "    .step(String(m.choose('pick', [1, 2])))",
+          "}",
+        ].join("\n")
+
+        const { factory, value } = yield* runInstrumented(source)
+        const lines = factory.source.split("\n")
+        assert.strictEqual(lines[2], "  m.__at(2).assert(")
+        assert.strictEqual(lines[3], "    m.__at(3).maybe('ok'),")
+        assert.strictEqual(lines[6], "  m.__at(7)")
+        assert.deepStrictEqual(value.log, [
+          ["maybe", 3, "ok"],
+          ["assert", 2, true],
+          ["choose", 7, "pick"],
+          ["step", 7, "2"],
+        ])
+      })
+    )
+
+    it.effect("instruments only references that resolve to the entry's receiver, whatever shadows its name", () =>
+      Effect.gen(function* instrumentsOnlyReferencesThat() {
+        const source = [
+          "const helper = m => m.step('top-level helper')",
+          "helper({ step: () => 1 })",
+          "export default function model(m) {",
+          "  const local = m => m.step('arrow parameter')",
+          "  function declared(x) { var m = x; return m.step('var in a function') }",
+          "  const destructured = ({ m }) => m.step('destructured parameter')",
+          "  const defaulted = ([m] = [null]) => m.step('array pattern with default')",
+          "  try { throw { step: () => 1 } } catch (m) { m.step('catch parameter') }",
+          "  { const { a: m } = { a: { step: () => 1 } }; m.step('block const') }",
+          "  for (const m of [{ step: () => 1 }]) m.step('loop head')",
+          "  { class m { static step() { return 1 } }; m.step('block class') }",
+          "  ;(() => { { function m() {}; m.step = () => 1; m.step('block function') } })()",
+          "  const named = function m() { m.step = () => 1; return m.step('named function expression') }",
+          "  switch (1) { case 1: let m = { step: () => 1 }; m.step('switch let') }",
+          "  const stub = { step: () => 1 }",
+          "  local(stub); declared(stub); destructured({ m: stub }); defaulted([stub]); named()",
+          "  m.step('the receiver')",
+          "  const later = () => m.step('closes over the receiver')",
+          "  later()",
+          "}",
+        ].join("\n")
+
+        const { factory, value } = yield* runInstrumented(source)
+        assert.deepStrictEqual(
+          factory.insertions?.map(({ line }) => line),
+          [17, 18]
+        )
+        assert.deepStrictEqual(value.log, [
+          ["step", 17, "the receiver"],
+          ["step", 18, "closes over the receiver"],
+        ])
+      })
+    )
+
+    it.effect("finds the receiver of every default export shape, keeping lines, parentheses and columns", () =>
+      Effect.gen(function* findsTheReceiverOf() {
+        const cases: readonly { readonly source: string; readonly entry: string; readonly call: string }[] = [
+          { source: "export default (m => m.step('x'))", entry: "__forkcheckModel", call: "m.__at(1).step('x')" },
+          {
+            source: "export default ((m: { step(e: string): void }) => {\n  m.step('x')\n})",
+            entry: "__forkcheckModel",
+            call: "m.__at(2).step('x')",
+          },
+          {
+            source:
+              "const myModel = (m: unknown & { step(e: string): void }) => {\n  m.step('x')\n}\nexport default myModel",
+            entry: "__forkcheckModel",
+            call: "m.__at(2).step('x')",
+          },
+          {
+            source: "export default\nfunction model(m) {\n  m.step('x')\n}",
+            entry: "model",
+            call: "m.__at(3).step('x')",
+          },
+          {
+            source: "export {\n  run as default\n}\nfunction run(m) { m.step('x') }",
+            entry: "run",
+            call: "m.__at(4).step",
+          },
+          {
+            source: "let run = (m) => {\n  m.step('x')\n}\nexport default run\nrun = (m) => m.step('swapped')",
+            entry: "__forkcheckModel",
+            call: "m.__at(2).step('x')",
+          },
+        ]
+
+        for (const { call, entry, source } of cases) {
+          const { factory, value } = yield* runInstrumented(source)
+          assert.strictEqual(factory.entryName, entry, source)
+          assert.include(factory.source, call, source)
+          assert.strictEqual(factory.source.split("\n").length, source.split("\n").length + 3, source)
+          const line = Number(CALL_LINE.exec(call)?.groups?.line)
+          assert.deepStrictEqual(value.log, [["step", line, "x"]], source)
+        }
+      })
+    )
+
+    it.effect("instruments nothing without the option or a receiver parameter, and maps columns back", () =>
+      Effect.gen(function* instrumentsNothingWithoutThe() {
+        const stripper = yield* TypeScriptStripper
+        const source = "export default function model(m) {\n  m.step('x'); return m.yield()\n}"
+        const plain = yield* stripper.modelFactory(source)
+        assert.notInclude(plain.source, "__at")
+        assert.isUndefined(plain.insertions)
+
+        const noReceiver = yield* stripper.modelFactory("export default function model() {\n  m.step('x')\n}", {
+          callSiteHook: hook,
+        })
+
+        assert.notInclude(noReceiver.source, "__at")
+
+        const instrumented = yield* stripper.modelFactory(source, { callSiteHook: hook })
+        const line = instrumented.source.split("\n")[2] ?? ""
+        assert.strictEqual(line, "  m.__at(2).step('x'); return m.__at(2).yield()")
+        const yieldColumn = line.indexOf("yield")
+        assert.strictEqual(instrumented.originalColumn(2, yieldColumn), "  m.step('x'); return m.".length)
+        assert.strictEqual(instrumented.originalColumn(2, line.indexOf("__at")), 3)
+        assert.strictEqual(instrumented.originalColumn(2, 0), 0)
+        assert.strictEqual(instrumented.originalColumn(1, 7), 7)
+      })
+    )
+
+    it.effect("maps compiled columns back through stripped types, export rewriting and instrumentation", () =>
+      Effect.gen(function* mapsCompiledColumnsBack() {
+        const stripper = yield* TypeScriptStripper
+
+        const cases = [
+          "export default function model(m: Api): void {\n  const a: number = 1; m.step('x' as string); const s: any = null; s.x\n}",
+          "type Api = { step(e: string): void }; export default (m: Api) => { m.step('x'); const s: Api | null = null; s!.x }",
+          "export default (m: { step(e: string): void }) => m.step(<string>'x') ?? (null as any).x",
+        ]
+
+        for (const source of cases) {
+          const factory = yield* stripper.modelFactory(source, { callSiteHook: hook })
+          const sourceLines = source.split("\n")
+          const lineNumber = sourceLines.findIndex((text) => text.includes(".x")) + 1
+          const compiled = factory.source.split("\n")[lineNumber] ?? ""
+
+          for (const token of ["step", "'x'", ".x"]) {
+            const original = (sourceLines[lineNumber - 1] ?? "").lastIndexOf(token)
+            const column = factory.originalColumn(lineNumber, compiled.lastIndexOf(token))
+            assert.strictEqual(column, original, `${token} in ${source}`)
+          }
+        }
+      })
+    )
+
+    it.effect("reports import and syntax errors at the column of the source the user wrote", () =>
+      Effect.gen(function* reportsImportAndSyntax() {
+        const stripper = yield* TypeScriptStripper
+
+        const imported =
+          "type T = number; const n: T = 1; import { readFile } from 'node:fs'\nexport default () => [n, readFile]"
+
+        const error = yield* failureOf(stripper.modelFactory(imported))
+        assert.strictEqual(error._tag, "UnsupportedImportError")
+        assert.deepStrictEqual(Predicate.isTagged(error, "UnsupportedImportError") ? error.location : undefined, {
+          line: 1,
+          column: imported.indexOf("import"),
+        })
+      })
+    )
+  })
+})

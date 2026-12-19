@@ -1,0 +1,347 @@
+import { parse, tokenizer } from "acorn"
+import type { AnyNode, Identifier, Literal, Node, Program } from "acorn"
+import { Effect, Option, Predicate, Schema } from "effect"
+import { transform } from "sucrase"
+
+import { childrenOf, patternNames } from "./call-site-instrumentation.ts"
+import type { Edit } from "./call-site-instrumentation.ts"
+import { ModelSyntaxError } from "./model-syntax-error.ts"
+import { SourceLocation } from "./source-location.ts"
+import { strippedColumnsOf } from "./source-map-columns.ts"
+import { strippedToOriginal } from "./stripped-column.ts"
+import type { StrippedColumn } from "./stripped-column.ts"
+import { UnsupportedImportError } from "./unsupported-import-error.ts"
+
+export interface ModuleRequest {
+  readonly specifier: string
+  readonly location: SourceLocation
+  readonly names: readonly string[]
+  readonly star: boolean
+}
+
+export interface ModelModule {
+  readonly js: string
+  readonly strippedColumns: readonly StrippedColumn[]
+  readonly program: Program
+  readonly requests: readonly ModuleRequest[]
+  readonly exports: ReadonlySet<string>
+  readonly file: string | undefined
+}
+
+export interface ModuleFile {
+  readonly path: string
+  readonly source: string
+}
+
+export interface ModelModules {
+  readonly entry: string
+  readonly resolve: (importer: string, request: ModuleRequest) => Effect.Effect<ModuleFile, UnsupportedImportError>
+}
+
+const decodeLocatedError = Schema.decodeUnknownOption(Schema.Struct({ loc: SourceLocation }))
+
+const transformPrefix = /^Error transforming model\.ts: /u
+
+const positionSuffix = / \(\d+:\d+\)$/u
+
+const atFile = (location: SourceLocation, file?: string): SourceLocation =>
+  file === undefined ? location : { ...location, file }
+
+export const syntaxError = (
+  cause: unknown,
+  file?: string,
+  columns: readonly StrippedColumn[] = [],
+  fromSucrase = true
+): ModelSyntaxError => {
+  const raw = Predicate.isError(cause) ? cause.message : String(cause)
+  const message = raw.replace(transformPrefix, "").replace(positionSuffix, "")
+
+  return Option.match(decodeLocatedError(cause), {
+    onNone: () => new ModelSyntaxError({ message, location: atFile({ line: 1, column: 0 }, file) }),
+    onSome: ({ loc }) =>
+      new ModelSyntaxError({
+        message,
+        location: atFile(
+          {
+            line: loc.line,
+            column: fromSucrase ? Math.max(0, loc.column - 1) : strippedToOriginal(columns, loc.line, loc.column),
+          },
+          file
+        ),
+      }),
+  })
+}
+
+export const locationOf = (node: Node, module: Pick<ModelModule, "file" | "strippedColumns">): SourceLocation => {
+  const line = node.loc?.start.line ?? 1
+
+  return atFile(
+    { line, column: strippedToOriginal(module.strippedColumns, line, node.loc?.start.column ?? 0) },
+    module.file
+  )
+}
+
+export const applyEdits = (js: string, edits: readonly Edit[]): string => {
+  let out = ""
+  let cursor = 0
+
+  for (const edit of edits.toSorted((left, right) => left.start - right.start || left.end - right.end)) {
+    out += `${js.slice(cursor, edit.start)}${edit.text}`
+    cursor = edit.end
+  }
+
+  return `${out}${js.slice(cursor)}`
+}
+
+const lineContent = /[^\n\r\u2028\u2029]/gu
+
+export const blank = (js: string, start: number, end: number): Edit => ({
+  start,
+  end,
+  text: js.slice(start, end).replaceAll(lineContent, " "),
+})
+
+export const exportedName = (node: Identifier | Literal): string =>
+  node.type === "Identifier" ? node.name : String(node.value)
+
+export const unsupportedImport = (
+  specifier: string,
+  location: SourceLocation,
+  reason: string
+): UnsupportedImportError =>
+  new UnsupportedImportError({
+    specifier,
+    location,
+    message: [
+      `${reason} "${specifier}".`,
+      "ForkCheck runs models in a deterministic, confined JS/TS VM sandbox with no host I/O or external npm runtime packages.",
+      "Use static relative imports of pure .ts or .js files with checkFile or the CLI. Use `import type` for types.",
+      "Stub I/O with in-memory state and model faults with check.maybe() or check.choose().",
+    ].join("\n"),
+  })
+
+const nonErasable = /\b(?:enum|namespace|module)\b/u
+
+const checkErasable = (source: string, file?: string): ModelSyntaxError | undefined => {
+  if (!nonErasable.test(source)) {
+    return undefined
+  }
+
+  const tokens = tokenizer(source, { ecmaVersion: "latest", locations: true, allowHashBang: true })
+
+  for (const token of tokens) {
+    const keyword = source.slice(token.start, token.end)
+
+    if (token.type.label !== "name" || !["enum", "namespace", "module"].includes(keyword)) {
+      continue
+    }
+
+    const name = tokens.getToken()
+
+    if (name.type.label !== "name") {
+      continue
+    }
+
+    const next = tokens.getToken().type.label
+
+    if ((next === "{" || next === ".") && token.loc !== undefined && token.loc !== null) {
+      return new ModelSyntaxError({
+        location: atFile(token.loc.start, file),
+        message:
+          `TypeScript ${keyword} declarations generate runtime code. ForkCheck accepts erasable TypeScript. Use a plain object with ` +
+          "`as const` or pure functions in a relative module.",
+      })
+    }
+  }
+
+  return undefined
+}
+
+const stripModel = (source: string, file?: string) => {
+  const result = transform(source, {
+    transforms: ["typescript"],
+    keepUnusedImports: true,
+    disableESTransforms: true,
+    filePath: "model.ts",
+    sourceMapOptions: { compiledFilename: "model.js" },
+  })
+
+  return {
+    js: result.code,
+    file,
+    strippedColumns: strippedColumnsOf(result.sourceMap?.mappings ?? "", result.code, source),
+  }
+}
+
+const dynamicImport = (node: AnyNode, module: ModelModule): UnsupportedImportError | undefined => {
+  const requireCall =
+    node.type === "CallExpression" && node.callee.type === "Identifier" && node.callee.name === "require"
+
+  if (node.type === "ImportExpression" || requireCall) {
+    const specifier = node.type === "ImportExpression" ? node.source : node.arguments[0]
+
+    return unsupportedImport(
+      specifier?.type === "Literal" ? String(specifier.value) : module.js.slice(node.start, node.end),
+      locationOf(node, module),
+      "Use a static ESM import instead of loading"
+    )
+  }
+
+  for (const child of childrenOf(node)) {
+    const error = dynamicImport(child, module)
+
+    if (error !== undefined) {
+      return error
+    }
+  }
+
+  return undefined
+}
+
+type ModuleStatement = Program["body"][number]
+
+const declaredExports = (node: ModuleStatement): string[] => {
+  if (node.type === "ExportDefaultDeclaration") {
+    return ["default"]
+  }
+
+  if (node.type === "ExportAllDeclaration" && node.exported) {
+    return [exportedName(node.exported)]
+  }
+
+  if (node.type !== "ExportNamedDeclaration") {
+    return []
+  }
+
+  const { declaration } = node
+
+  if (declaration === undefined || declaration === null) {
+    return node.specifiers.map(({ exported }) => exportedName(exported))
+  }
+
+  return declaration.type === "VariableDeclaration"
+    ? declaration.declarations.flatMap(({ id }) => patternNames(id))
+    : [declaration.id.name]
+}
+
+const moduleRequest = (node: ModuleStatement, module: ModelModule): ModuleRequest | undefined => {
+  const location = locationOf(node, module)
+
+  if (node.type === "ExportAllDeclaration") {
+    return { specifier: String(node.source.value), location, names: [], star: !node.exported }
+  }
+
+  if (node.type === "ImportDeclaration") {
+    const names = node.specifiers.flatMap((binding) => {
+      if (binding.type === "ImportSpecifier") {
+        return [exportedName(binding.imported)]
+      }
+
+      return binding.type === "ImportDefaultSpecifier" ? ["default"] : []
+    })
+
+    return { specifier: String(node.source.value), location, names, star: false }
+  }
+
+  if (node.type === "ExportNamedDeclaration" && node.source) {
+    const names = node.specifiers.map(({ local }) => exportedName(local))
+
+    return { specifier: String(node.source.value), location, names, star: false }
+  }
+
+  return undefined
+}
+
+const isInlineTypeOnly = (node: ModuleStatement, module: ModelModule, source: string): boolean => {
+  if (
+    (node.type !== "ExportNamedDeclaration" && node.type !== "ImportDeclaration") ||
+    !node.source ||
+    node.specifiers.length > 0
+  ) {
+    return false
+  }
+
+  const start = locationOf(node, module)
+  const end = locationOf(node.source, module)
+  const lines = source.split("\n").slice(start.line - 1, end.line)
+  const last = lines.length - 1
+  lines[last] = lines[last]?.slice(0, end.column) ?? ""
+
+  const clause = lines.join("\n").slice(start.column)
+  const tokens = tokenizer(clause, { ecmaVersion: "latest" })
+
+  for (const token of tokens) {
+    if (token.type.label === "{") {
+      const next = tokens.getToken()
+
+      return clause.slice(next.start, next.end) === "type"
+    }
+  }
+
+  return false
+}
+
+export const parseModelModule = Effect.fnUntraced(function* parseModelModule(source: string, file?: string) {
+  const invalid = yield* Effect.try({
+    try: () => checkErasable(source, file),
+    catch: (cause) => syntaxError(cause, file, [], false),
+  })
+
+  if (invalid !== undefined) {
+    return yield* invalid
+  }
+
+  const stripped = yield* Effect.try({
+    try: () => stripModel(source, file),
+    catch: (cause) => syntaxError(cause, file),
+  })
+
+  const program = yield* Effect.try({
+    try: () =>
+      parse(stripped.js, { ecmaVersion: "latest", sourceType: "module", locations: true, allowHashBang: true }),
+    catch: (cause) => syntaxError(cause, file, stripped.strippedColumns, false),
+  })
+
+  const requests: ModuleRequest[] = []
+  const edits: Edit[] = []
+
+  const module: ModelModule = {
+    ...stripped,
+    program,
+    requests,
+    exports: new Set(program.body.flatMap(declaredExports)),
+  }
+
+  for (const node of program.body) {
+    const request = moduleRequest(node, module)
+
+    if (request === undefined) {
+      continue
+    }
+
+    if (isInlineTypeOnly(node, module, source)) {
+      edits.push(blank(module.js, node.start, node.end))
+      continue
+    }
+
+    const { specifier, location } = request
+
+    if (!specifier.startsWith("./") && !specifier.startsWith("../")) {
+      return yield* unsupportedImport(specifier, location, "Unsupported runtime import")
+    }
+
+    if (file === undefined) {
+      return yield* unsupportedImport(specifier, location, "A source string has no file path to resolve")
+    }
+
+    requests.push(request)
+  }
+
+  const dynamic = dynamicImport(program, module)
+
+  if (dynamic !== undefined) {
+    return yield* dynamic
+  }
+
+  return { ...module, js: applyEdits(module.js, edits) }
+})

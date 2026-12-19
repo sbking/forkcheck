@@ -1,0 +1,156 @@
+import { assert, layer } from "@effect/vitest"
+import { Effect, FileSystem, Path } from "effect"
+
+import { GuestExecutionError } from "../src/domain/errors/guest-execution-error.ts"
+import { ForkCheckNodeLayer } from "../src/node.ts"
+import { ModelSyntaxError } from "../src/runtime/model-syntax-error.ts"
+import { UnsupportedImportError } from "../src/runtime/unsupported-import-error.ts"
+import { ForkCheckEngine } from "../src/services/fork-check-engine.ts"
+
+const project = Effect.gen(function* project() {
+  const fs = yield* FileSystem.FileSystem
+  const path = yield* Path.Path
+  const dir = yield* fs.makeTempDirectoryScoped()
+  const root = yield* fs.realPath(dir)
+
+  const write = Effect.fnUntraced(function* write(name: string, source: string) {
+    const file = path.join(root, name)
+    yield* fs.makeDirectory(path.dirname(file), { recursive: true })
+    yield* fs.writeFileString(file, source)
+
+    return file
+  })
+
+  return { write, engine: yield* ForkCheckEngine }
+})
+
+layer(ForkCheckNodeLayer)("file model modules", (it) => {
+  it.effect("links one copy per file, preserves live bindings and isolates same-named sibling helpers", () =>
+    Effect.gen(function* linkedGraph() {
+      const { write, engine } = yield* project
+      yield* write("count.ts", "export let count = 0\nexport function bump() { count++ }")
+      yield* write(
+        "left/index.ts",
+        [
+          'import { bump } from "../count"',
+          "const amount = 1",
+          "export default function add(n: number) { bump(); return n + amount }",
+        ].join("\n")
+      )
+      yield* write(
+        "right.js",
+        [
+          'import * as counter from "./count.js"',
+          "const amount = 2",
+          "export function add(n) { counter.bump(); return n + amount }",
+        ].join("\n")
+      )
+      yield* write("barrel.ts", 'export { add as right } from "./right.js"')
+
+      const file = yield* write(
+        "bank.forkcheck.ts",
+        [
+          'import type { CheckAPI } from "forkcheck"',
+          'import { type Ignored } from "no-runtime"',
+          'export type { Money } from "types"',
+          'import left from "./left"',
+          'import { right as other } from "./barrel.ts"',
+          'import { count } from "./count.ts"',
+          "export function model(check: CheckAPI) {",
+          "  const balance = other(left(0))",
+          '  check.step("transferred")',
+          '  check.assert(count === 2 && balance === 3, "bad linkage")',
+          '  check.assert(!check.maybe("lose ack"), "lost ack")',
+          "}",
+        ].join("\n")
+      )
+
+      const result = yield* engine.checkFile(file)
+      const [failure] = result.counterexamples
+      assert.isDefined(failure)
+      assert.strictEqual(failure.message, "lost ack")
+      assert.deepStrictEqual(
+        failure.trace.map((event) => event.line),
+        [9, 11, 11]
+      )
+      assert.deepStrictEqual(failure.decisions.map(Number), [1])
+      const replayed = yield* engine.replayFile(file, failure.decisions)
+      assert.deepStrictEqual(replayed.counterexamples, [failure])
+
+      yield* write("count.ts", "export let count = 0\nexport function bump() { count += 2 }")
+      const changed = yield* engine.checkFile(file)
+      assert.strictEqual(changed.counterexamples[0]?.message, "bad linkage")
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("rejects a cycle on the closing edge, even with a .js alias for a .ts entry", () =>
+    Effect.gen(function* cycle() {
+      const { write, engine } = yield* project
+      const a = yield* write("a.ts", 'import "./b"\nexport default function model() {}')
+      const b = yield* write("b.ts", 'const n = 1\nimport "./a.js"\nexport { n }')
+      const failure = yield* Effect.flip(engine.checkFile(a))
+      assert.instanceOf(failure, UnsupportedImportError)
+      assert.include(failure.message, "a.ts -> b.ts -> a.ts")
+      assert.deepStrictEqual(failure.location, { file: b, line: 2, column: 0 })
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("pinpoints errors in typed helpers and in the entry after multiline imports", () =>
+    Effect.gen(function* helperLocations() {
+      const { write, engine } = yield* project
+
+      const file = yield* write(
+        "main.ts",
+        [
+          "import {",
+          "  test",
+          '} from "./helper"',
+          "export default function model(m) {",
+          '  m.step("before"); test()',
+          "  const state: null = null; state.bad",
+          "}",
+        ].join("\n")
+      )
+
+      const helper = yield* write("helper.ts", "export function test() {\n  const x: number = ;\n}")
+      const syntax = yield* Effect.flip(engine.checkFile(file))
+      assert.instanceOf(syntax, ModelSyntaxError)
+      assert.deepStrictEqual(syntax.location, { file: helper, line: 2, column: 20 })
+
+      yield* write("helper.ts", "export function test() {\n  const state: null = null; state.bad\n}")
+      const runtime = yield* Effect.flip(engine.checkFile(file))
+      assert.instanceOf(runtime, GuestExecutionError)
+      assert.deepStrictEqual(runtime.modelLocation, { file: helper, line: 2, column: 28 })
+
+      yield* write("helper.ts", "export function test() {}")
+      const entry = yield* Effect.flip(engine.checkFile(file))
+      assert.instanceOf(entry, GuestExecutionError)
+      assert.deepStrictEqual(entry.modelLocation, { file, line: 6, column: 28 })
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("rejects unused runtime imports at any depth, including missing named exports", () =>
+    Effect.gen(function* badImport() {
+      const { write, engine } = yield* project
+      const file = yield* write("main.ts", 'import { f } from "./helper"\nexport default () => f()')
+      const missing = yield* Effect.flip(engine.checkFile(file))
+      assert.instanceOf(missing, UnsupportedImportError)
+      assert.include(missing.message, "Cannot resolve")
+
+      for (const name of ["node:fs", "zod", "postgres", "lodash"]) {
+        const helper = yield* write("helper.ts", `export const f = () => 0\nimport unused from "${name}"`)
+        const denied = yield* Effect.flip(engine.checkFile(file))
+        assert.instanceOf(denied, UnsupportedImportError)
+        assert.strictEqual(denied.specifier, name)
+        assert.deepStrictEqual(denied.location, { file: helper, line: 2, column: 0 })
+        assert.include(denied.message, "check.maybe()")
+        assert.include(denied.message, "check.choose()")
+      }
+
+      yield* write("helper.ts", "export const other = 1")
+      const noBinding = yield* Effect.flip(engine.checkFile(file))
+      assert.instanceOf(noBinding, UnsupportedImportError)
+      assert.include(noBinding.message, 'no export named "f"')
+    }).pipe(Effect.scoped)
+  )
+})

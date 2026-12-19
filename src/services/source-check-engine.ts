@@ -1,0 +1,393 @@
+import { Context, Duration, Effect, Layer, Match, Option, pipe, Predicate, Schema } from "effect"
+
+import { annotateCounterexample, annotateSpine, annotateTrace, buildPrefixStats } from "../domain/annotate.ts"
+import { CheckConfigError } from "../domain/errors/check-config-error.ts"
+import { GuestCompileError } from "../domain/errors/guest-compile-error.ts"
+import { GuestExecutionError } from "../domain/errors/guest-execution-error.ts"
+import { GuestProtocolError } from "../domain/errors/guest-protocol-error.ts"
+import { RustRunnerError } from "../domain/errors/rust-runner-error.ts"
+import { UnknownModelError } from "../domain/errors/unknown-model-error.ts"
+import { BranchPath, CheckOptions, SliceOptions } from "../domain/model.ts"
+import type { CheckOptionsInput, SliceOptionsInput, Variant, VmKind } from "../domain/model.ts"
+import { GuestExploreReport } from "../domain/result.ts"
+import type {
+  CheckResult,
+  CheckStatus,
+  PathInspection,
+  PrefixExpansion,
+  ProbeResult,
+  TruncationReason,
+} from "../domain/result.ts"
+import { ExpansionNode, GuestSpineData } from "../domain/trace.ts"
+import { searchGuestSource } from "../guest/search.guest.bundle.ts"
+import type { ExpandConfig, ExploreConfig, GuestOperation, InspectConfig } from "../guest/search.guest.ts"
+import { findScenario, variantOf } from "../models/index.ts"
+import type { ModelCompileError, VmError } from "../runtime/errors.ts"
+import { ForkScriptVm } from "../runtime/forkscript-vm.ts"
+import type { ModelFactory } from "../runtime/model-factory.ts"
+import type { SourceLocation } from "../runtime/source-location.ts"
+import { TypeScriptStripper } from "../runtime/typescript-stripper.ts"
+import type { CallSiteHook } from "../runtime/typescript-stripper.ts"
+import type { VmBudgetExceededError } from "../runtime/vm-budget-exceeded-error.ts"
+
+export type CheckError =
+  | CheckConfigError
+  | ModelCompileError
+  | GuestCompileError
+  | GuestExecutionError
+  | GuestProtocolError
+  | VmBudgetExceededError
+  | RustRunnerError
+
+const guestLineCount = searchGuestSource.split("\n").length
+
+export const modelCallSites: CallSiteHook = {
+  hook: "__at",
+  methods: [
+    "spawn",
+    "join",
+    "yield",
+    "waitUntil",
+    "locals",
+    "step",
+    "choose",
+    "maybe",
+    "exploreAsync",
+    "assert",
+    "assume",
+  ],
+}
+
+const compileKinds: ReadonlySet<string> = new Set(["ParseError", "UnsupportedSyntax"])
+
+const withElapsedMs = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.map(Effect.timed(effect), ([duration, value]) => ({
+    value,
+    elapsedMs: Math.round(Duration.toMillis(duration) * 10) / 10,
+  }))
+
+const decodeOptions = <Options, OptionsInput>(schema: Schema.Codec<Options, OptionsInput>, input: OptionsInput) =>
+  Schema.decodeEffect(schema)(input).pipe(
+    Effect.mapError((invalid) => new CheckConfigError({ message: invalid.message }))
+  )
+
+const decodePath = (input: readonly number[]) =>
+  Schema.decodeEffect(BranchPath)(input).pipe(
+    Effect.mapError((invalid) => new CheckConfigError({ message: `Invalid branch path: ${invalid.message}` }))
+  )
+
+const statusOf = (counterexamples: number, reasons: readonly TruncationReason[]): CheckStatus => {
+  if (counterexamples > 0) {
+    return "COUNTEREXAMPLE"
+  }
+
+  return reasons.length > 0 ? "TRUNCATED" : "PASS"
+}
+
+const programFrame = /<program>:(?<line>\d+):(?<column>\d+)/gu
+
+const modelLocationOf = (location: SourceLocation | undefined, factory: ModelFactory, message: string) => {
+  const original = (line: number, column: number) =>
+    factory.originalLocation(line - guestLineCount, Math.max(0, column - 1))
+
+  if (location !== undefined) {
+    const direct = original(location.line, location.column)
+
+    if (direct !== undefined) {
+      return Option.some(direct)
+    }
+  }
+
+  for (const match of message.matchAll(programFrame)) {
+    const frame = original(Number(match.groups?.line), Number(match.groups?.column))
+
+    if (frame !== undefined) {
+      return Option.some(frame)
+    }
+  }
+
+  return Option.fromUndefinedOr(factory.entryLocation)
+}
+
+const toGuestError = (failure: VmError | RustRunnerError, factory: ModelFactory) =>
+  Match.valueTags(failure, {
+    VmBudgetExceededError: (budgetExceeded) => budgetExceeded,
+    RustRunnerError: (runnerFailure) => runnerFailure,
+    VmExecutionError: ({ kind, location, message }) => {
+      const fields = Option.match(modelLocationOf(location, factory, message), {
+        onNone: () => ({ kind, message }),
+        onSome: (modelLocation) => ({ kind, message, modelLocation }),
+      })
+
+      return compileKinds.has(kind) ? new GuestCompileError(fields) : new GuestExecutionError(fields)
+    },
+  })
+
+const explorationResult = (
+  report: GuestExploreReport,
+  counterexamples: CheckResult["counterexamples"],
+  elapsedMs: number
+) => ({
+  status: statusOf(counterexamples.length, report.reasons),
+  truncated: report.reasons.length > 0,
+  reasons: report.reasons,
+  metrics: { ...report.metrics, elapsedMs },
+  counterexamples,
+  firstPassBranchPath: report.firstPassBranchPath,
+  prefixStats: buildPrefixStats(report.stats, report.statFailPaths),
+  statOverflow: report.statOverflow,
+})
+
+export interface SourceChecks<Source = string> {
+  readonly checkSource: (source: Source, options?: CheckOptionsInput) => Effect.Effect<CheckResult, CheckError>
+  readonly checkModelById: (
+    id: string,
+    variant: Variant,
+    options?: CheckOptionsInput
+  ) => Effect.Effect<CheckResult, CheckError | UnknownModelError>
+  readonly replay: (
+    source: Source,
+    decisions: readonly number[],
+    options?: { readonly vm?: VmKind }
+  ) => Effect.Effect<CheckResult, CheckError>
+  readonly inspectPath: (
+    source: string,
+    branchPath: readonly number[],
+    options?: SliceOptionsInput
+  ) => Effect.Effect<PathInspection, CheckError>
+  readonly expandPrefix: (
+    source: string,
+    prefix: readonly number[],
+    options?: SliceOptionsInput
+  ) => Effect.Effect<PrefixExpansion, CheckError>
+  readonly probePrefix: (
+    source: string,
+    prefix: readonly number[],
+    options?: SliceOptionsInput
+  ) => Effect.Effect<ProbeResult, CheckError>
+}
+
+type ExecuteRust = (
+  program: string,
+  options: { readonly timeout: Duration.Duration }
+) => Effect.Effect<unknown, VmError | RustRunnerError>
+
+export const sourceCheckOperations = (
+  executeRust: ExecuteRust = () => Effect.fail(RustRunnerError.unavailable())
+): Effect.Effect<SourceChecks<string | ModelFactory>, never, TypeScriptStripper | ForkScriptVm> =>
+  Effect.gen(function* buildSourceChecks() {
+    const stripper = yield* TypeScriptStripper
+    const tsVm = yield* ForkScriptVm
+
+    const runGuest = <A>(
+      operation: GuestOperation,
+      config: ExploreConfig | InspectConfig | ExpandConfig,
+      factory: ModelFactory,
+      schema: Schema.Decoder<A>,
+      vm: VmKind,
+      timeoutMs: number
+    ) => {
+      const program = `${searchGuestSource}\nreturn ${operation}(${JSON.stringify(config)}, ${factory.source})`
+      const timeout = Duration.millis(timeoutMs)
+      const run = vm === "rust" ? executeRust(program, { timeout }) : tsVm.execute(program, { timeout })
+
+      return run.pipe(
+        Effect.mapError((failure) => toGuestError(failure, factory)),
+        Effect.flatMap(Schema.decodeUnknownEffect(schema)),
+        Effect.catchTag("SchemaError", (invalid) =>
+          Effect.fail(new GuestProtocolError({ operation, message: invalid.message }))
+        ),
+        Effect.withSpan(`SourceCheckEngine.guest.${operation}`, { attributes: { vm } })
+      )
+    }
+
+    const explore = Effect.fnUntraced(function* explore(
+      source: string | ModelFactory,
+      options: CheckOptions,
+      overrides: { readonly replayDecisions: number[] | null; readonly prefix: number[] }
+    ) {
+      const factory = Predicate.isString(source)
+        ? yield* stripper.modelFactory(source, { callSiteHook: modelCallSites })
+        : source
+
+      const config: ExploreConfig = {
+        strategy: options.strategy,
+        maxBranches: options.maxBranches,
+        maxDepth: options.maxDepth,
+        maxCounterexamples: options.maxCounterexamples,
+        findAll: options.findAll,
+        recordTree: options.recordTree,
+        maxTreeNodes: options.maxTreeNodes,
+        maxStatNodes: options.maxStatNodes,
+        ...overrides,
+      }
+
+      const report = yield* runGuest("explore", config, factory, GuestExploreReport, options.vm, options.timeoutMs)
+
+      const counterexamples = yield* pipe(
+        report.counterexamples,
+        Effect.forEach((failure) => annotateCounterexample(failure, "explore"))
+      )
+
+      const tree =
+        report.tree === null
+          ? undefined
+          : yield* pipe(
+              report.tree,
+              Effect.forEach(({ trace, ...node }) =>
+                trace === undefined
+                  ? Effect.succeed(node)
+                  : Effect.map(annotateTrace(trace, "explore"), (annotated) => ({ ...node, trace: annotated }))
+              )
+            )
+
+      return { report, counterexamples, tree }
+    })
+
+    const checkSource = Effect.fn("SourceCheckEngine.checkSource")(function* checkSource(
+      source: string | ModelFactory,
+      input: CheckOptionsInput = {}
+    ) {
+      const {
+        elapsedMs,
+        value: { counterexamples, report, tree },
+      } = yield* withElapsedMs(
+        Effect.flatMap(decodeOptions(CheckOptions, input), (options) =>
+          explore(source, options, { replayDecisions: null, prefix: [] })
+        )
+      )
+
+      const result = { ...explorationResult(report, counterexamples, elapsedMs), actors: report.actors }
+
+      return tree === undefined ? result : ({ ...result, tree } satisfies CheckResult)
+    })
+
+    const replay = Effect.fn("SourceCheckEngine.replay")(function* replay(
+      source: string | ModelFactory,
+      decisions: readonly number[],
+      replayOptions: { readonly vm?: VmKind } = {}
+    ) {
+      const {
+        elapsedMs,
+        value: { counterexamples, report },
+      } = yield* withElapsedMs(
+        Effect.gen(function* replayDecisions() {
+          const path = yield* decodePath(decisions)
+
+          const options = yield* decodeOptions(CheckOptions, {
+            ...replayOptions,
+            maxBranches: 1,
+            maxDepth: Math.max(path.length, 64),
+          })
+
+          return yield* explore(source, options, { replayDecisions: [...path], prefix: [] })
+        })
+      )
+
+      return { ...explorationResult(report, counterexamples, elapsedMs), actors: report.actors } satisfies CheckResult
+    })
+
+    const checkModelById = Effect.fn("SourceCheckEngine.checkModelById")(function* checkModelById(
+      id: string,
+      variant: Variant,
+      options?: CheckOptionsInput
+    ) {
+      const scenario = yield* Effect.fromOption(
+        findScenario(id),
+        () => new UnknownModelError({ id, message: `No scenario named "${id}"` })
+      )
+
+      return yield* checkSource(variantOf(scenario, variant).source, options)
+    })
+
+    const inspectPath = Effect.fn("SourceCheckEngine.inspectPath")(function* inspectPath(
+      source: string,
+      branchPath: readonly number[],
+      input: SliceOptionsInput = {}
+    ) {
+      const { elapsedMs, value } = yield* withElapsedMs(
+        Effect.gen(function* inspectBranch() {
+          const options = yield* decodeOptions(SliceOptions, input)
+          const path = yield* decodePath(branchPath)
+          const factory = yield* stripper.modelFactory(source, { callSiteHook: modelCallSites })
+          const config: InspectConfig = { branchPath: [...path], maxDepth: options.maxDepth }
+          const guest = yield* runGuest("inspectPath", config, factory, GuestSpineData, options.vm, options.timeoutMs)
+
+          return { branchPath: path, data: yield* annotateSpine(guest) }
+        })
+      )
+
+      return { ...value, elapsedMs } satisfies PathInspection
+    })
+
+    const expandPrefix = Effect.fn("SourceCheckEngine.expandPrefix")(function* expandPrefix(
+      source: string,
+      prefix: readonly number[],
+      input: SliceOptionsInput = {}
+    ) {
+      const { elapsedMs, value } = yield* withElapsedMs(
+        Effect.gen(function* expandBelowPrefix() {
+          const options = yield* decodeOptions(SliceOptions, input)
+          const path = yield* decodePath(prefix)
+          const factory = yield* stripper.modelFactory(source, { callSiteHook: modelCallSites })
+          const config: ExpandConfig = { prefix: [...path], maxNodes: options.maxNodes, maxDepth: options.maxDepth }
+
+          const nodes = yield* runGuest(
+            "expandPrefix",
+            config,
+            factory,
+            Schema.Array(ExpansionNode),
+            options.vm,
+            options.timeoutMs
+          )
+
+          return { prefix: path, nodes }
+        })
+      )
+
+      return { ...value, elapsedMs } satisfies PrefixExpansion
+    })
+
+    const probePrefix = Effect.fn("SourceCheckEngine.probePrefix")(function* probePrefix(
+      source: string,
+      prefix: readonly number[],
+      input: SliceOptionsInput = {}
+    ) {
+      const {
+        elapsedMs,
+        value: { counterexamples, path, report },
+      } = yield* withElapsedMs(
+        Effect.gen(function* probeBelowPrefix() {
+          const slice = yield* decodeOptions(SliceOptions, input)
+          const prefixPath = yield* decodePath(prefix)
+
+          const options = yield* decodeOptions(CheckOptions, {
+            vm: slice.vm,
+            strategy: "bfs",
+            maxBranches: slice.maxBranches,
+            maxDepth: slice.maxDepth,
+            maxStatNodes: 4096,
+            timeoutMs: slice.timeoutMs,
+          })
+
+          const explored = yield* explore(source, options, { replayDecisions: null, prefix: [...prefixPath] })
+
+          return { ...explored, path: prefixPath }
+        })
+      )
+
+      return { prefix: path, ...explorationResult(report, counterexamples, elapsedMs) } satisfies ProbeResult
+    })
+
+    return { checkSource, checkModelById, replay, inspectPath, expandPrefix, probePrefix }
+  })
+
+export class SourceCheckEngine extends Context.Service<SourceCheckEngine, SourceChecks>()(
+  "forkcheck/SourceCheckEngine"
+) {
+  static readonly layer = Layer.effect(SourceCheckEngine, sourceCheckOperations())
+}
+
+export const ForkCheckBrowserLayer = SourceCheckEngine.layer.pipe(
+  Layer.provide([TypeScriptStripper.layer, ForkScriptVm.layer])
+)

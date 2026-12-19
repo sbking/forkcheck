@@ -1,0 +1,309 @@
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime"
+import { Console, Data, Effect, Option, pipe, Predicate, Result, Runtime, Schema } from "effect"
+import { Argument, Command, Flag } from "effect/cli"
+
+import { diagnostic, quoteShellArg } from "./cli-diagnostics.ts"
+import type { CliFailure } from "./cli-diagnostics.ts"
+import { initProject } from "./cli-init.ts"
+import { UnknownModelError } from "./domain/errors/unknown-model-error.ts"
+import { Variant } from "./domain/model.ts"
+import type { CheckOptionsInput, VmKind } from "./domain/model.ts"
+import type { CheckResult, CheckStatus } from "./domain/result.ts"
+import { formatResult } from "./format-result.ts"
+import { agentGuide } from "./guest/search.guest.bundle.ts"
+import { findScenario, scenarios, variantOf } from "./models/index.ts"
+import { ForkCheckNodeLayer } from "./node.ts"
+import { ForkCheckEngine } from "./services/fork-check-engine.ts"
+
+type Status = CheckStatus | "ERROR"
+
+const exitCodes: Record<Status, number> = { PASS: 0, COUNTEREXAMPLE: 1, TRUNCATED: 2, ERROR: 3 }
+
+const severity: readonly Status[] = ["ERROR", "COUNTEREXAMPLE", "TRUNCATED", "PASS"]
+
+class VerdictExit extends Data.TaggedError("VerdictExit")<{ readonly code: number }> {
+  override readonly [Runtime.errorExitCode]: number = this.code
+  override readonly [Runtime.errorReported] = false
+}
+
+const exit = (status: Status) =>
+  status === "PASS" ? Effect.void : Effect.fail(new VerdictExit({ code: exitCodes[status] }))
+
+const searchFlags = {
+  vm: Flag.Literals("vm", ["ts", "rust"]).pipe(
+    Flag.withDescription("ForkScript VM to run the search on"),
+    Flag.withDefault("ts")
+  ),
+  strategy: Flag.Literals("strategy", ["bfs", "dfs"]).pipe(
+    Flag.withDescription("bfs finds a shortest counterexample; dfs follows the first branch down"),
+    Flag.withDefault("bfs")
+  ),
+  maxBranches: Flag.Int("max-branches").pipe(Flag.withDescription("Branch budget"), Flag.optional),
+  maxDepth: Flag.Int("max-depth").pipe(Flag.withDescription("Decision depth limit"), Flag.optional),
+  maxCounterexamples: Flag.Int("max-counterexamples").pipe(
+    Flag.withDescription("Counterexamples to collect with --all"),
+    Flag.optional
+  ),
+  all: Flag.Boolean("all").pipe(
+    Flag.withDescription("Keep searching after the first counterexample"),
+    Flag.withDefault(false)
+  ),
+  recordTree: Flag.Boolean("record-tree").pipe(
+    Flag.withDescription("Include the decision tree in --json output"),
+    Flag.withDefault(false)
+  ),
+  json: Flag.Boolean("json").pipe(Flag.withDescription("Print the result as JSON"), Flag.withDefault(false)),
+  replay: Flag.String("replay").pipe(
+    Flag.withDescription("Replay one branch by its comma-separated decisions, as a counterexample prints them"),
+    Flag.withSchema(
+      Schema.String.pipe(
+        Schema.check(Schema.isPattern(/^(?:\d+(?:,\d+)*)?$/u, { message: "Expected comma-separated decision indices" }))
+      )
+    ),
+    Flag.optional
+  ),
+}
+
+interface SearchFlags {
+  readonly vm: VmKind
+  readonly strategy: "bfs" | "dfs"
+  readonly maxBranches: Option.Option<number>
+  readonly maxDepth: Option.Option<number>
+  readonly maxCounterexamples: Option.Option<number>
+  readonly all: boolean
+  readonly recordTree: boolean
+  readonly json: boolean
+  readonly replay: Option.Option<string>
+}
+
+const checkOptionsOf = (flags: SearchFlags): CheckOptionsInput => {
+  const chosen: CheckOptionsInput = {
+    vm: flags.vm,
+    strategy: flags.strategy,
+    findAll: flags.all,
+    recordTree: flags.recordTree,
+  }
+
+  const withBranches: CheckOptionsInput = Option.match(flags.maxBranches, {
+    onNone: () => chosen,
+    onSome: (maxBranches) => ({ ...chosen, maxBranches }),
+  })
+
+  const withDepth: CheckOptionsInput = Option.match(flags.maxDepth, {
+    onNone: () => withBranches,
+    onSome: (maxDepth) => ({ ...withBranches, maxDepth }),
+  })
+
+  return Option.match(flags.maxCounterexamples, {
+    onNone: () => withDepth,
+    onSome: (maxCounterexamples) => ({ ...withDepth, maxCounterexamples }),
+  })
+}
+
+const replayDecisionsOf = (text: string): number[] => (text === "" ? [] : text.split(",").map(Number))
+
+interface CheckTarget {
+  readonly name: string
+  readonly command: string
+  readonly run: Effect.Effect<CheckResult, CliFailure>
+  readonly source?: string
+}
+
+const report = Effect.fnUntraced(function* report(flags: SearchFlags, targets: readonly CheckTarget[]) {
+  const counts: Record<Status, number> = { PASS: 0, COUNTEREXAMPLE: 0, TRUNCATED: 0, ERROR: 0 }
+  const multiple = targets.length > 1
+
+  const runTarget = Effect.fnUntraced(function* runTarget(target: CheckTarget) {
+    const outcome = yield* Effect.result(target.run)
+    const heading = multiple ? `${target.name}\n` : ""
+
+    if (Result.isFailure(outcome)) {
+      counts.ERROR += 1
+      const error = yield* diagnostic(outcome.failure, target.source)
+
+      if (!flags.json) {
+        yield* Console.error(heading + error)
+      }
+
+      return { status: "ERROR" as const, error }
+    }
+
+    const result = outcome.success
+    counts[result.status] += 1
+
+    if (!flags.json) {
+      const vm = flags.vm === "rust" ? " --vm rust" : ""
+
+      const formatted = formatResult(
+        result,
+        (decisions) => `forkcheck ${target.command}${vm} --replay ${quoteShellArg(decisions)}`
+      )
+
+      yield* Console.log(heading + formatted)
+    }
+
+    return result
+  })
+
+  const results = yield* pipe(targets, Effect.forEach(runTarget))
+
+  const status = severity.find((kind) => counts[kind] > 0) ?? "PASS"
+
+  if (flags.json) {
+    const output = multiple
+      ? { status, counts, results: results.map((result, index) => ({ file: targets[index]?.name, ...result })) }
+      : results[0]
+
+    yield* Console.log(JSON.stringify(output, null, 2))
+  } else if (multiple) {
+    yield* Console.log(
+      `\n${targets.length} files · ${counts.PASS} passed · ${counts.COUNTEREXAMPLE} with counterexamples · ${counts.TRUNCATED} truncated · ${counts.ERROR} errors`
+    )
+  }
+
+  return yield* exit(status)
+})
+
+const check = Command.make(
+  "check",
+  {
+    ...searchFlags,
+    files: Argument.String("model").pipe(Argument.withDescription("Paths to JS or TS models"), Argument.atLeast(1)),
+  },
+  Effect.fnUntraced(function* check(flags) {
+    const engine = yield* ForkCheckEngine
+
+    const targets = flags.files.map((file) => ({
+      name: file,
+      command: `check ${quoteShellArg(file)}`,
+      run: Option.match(flags.replay, {
+        onNone: () => engine.checkFile(file, checkOptionsOf(flags)),
+        onSome: (text) => engine.replayFile(file, replayDecisionsOf(text), { vm: flags.vm }),
+      }),
+    }))
+
+    return yield* report(flags, targets)
+  })
+).pipe(Command.withDescription("Explore one or more model files. You can omit the word check."))
+
+const scenarioOptions = {
+  id: Argument.String("id").pipe(Argument.withDescription("Scenario ID from forkcheck list")),
+  variant: Flag.Literals("variant", Variant.literals).pipe(
+    Flag.withDescription("Select the buggy or fixed model"),
+    Flag.withDefault("buggy")
+  ),
+}
+
+const unknownModel = (id: string) => new UnknownModelError({ id, message: `No scenario named "${id}"` })
+
+const scenario = Command.make(
+  "scenario",
+  { ...searchFlags, ...scenarioOptions },
+  Effect.fnUntraced(function* scenario(flags) {
+    const engine = yield* ForkCheckEngine
+    const entry = findScenario(flags.id)
+
+    if (Option.isNone(entry)) {
+      return yield* report(flags, [{ name: flags.id, command: "", run: Effect.fail(unknownModel(flags.id)) }])
+    }
+
+    const { source } = variantOf(entry.value, flags.variant)
+
+    const run = Option.match(flags.replay, {
+      onNone: () => engine.checkSource(source, checkOptionsOf(flags)),
+      onSome: (text) => engine.replay(source, replayDecisionsOf(text), { vm: flags.vm }),
+    })
+
+    return yield* report(flags, [
+      {
+        name: flags.id,
+        command: `scenario ${flags.id} --variant ${flags.variant}`,
+        run,
+        source,
+      },
+    ])
+  })
+).pipe(Command.withDescription("Check a built-in scenario"))
+
+const list = Command.make("list", {}, () =>
+  Console.log(
+    scenarios.map((entry) => `${entry.meta.id.padEnd(16)} ${entry.meta.name}: ${entry.meta.blurb}`).join("\n")
+  )
+).pipe(Command.withDescription("List the built-in scenarios"))
+
+const show = Command.make(
+  "show",
+  scenarioOptions,
+  Effect.fnUntraced(function* show({ id, variant }) {
+    const entry = yield* Effect.fromOption(findScenario(id), () => unknownModel(id))
+
+    yield* Console.log(variantOf(entry, variant).source.trimEnd())
+  })
+).pipe(Command.withDescription("Print a built-in model's source"))
+
+const init = Command.make(
+  "init",
+  {
+    dir: Argument.String("dir").pipe(Argument.withDefault(".")),
+    skill: Flag.Boolean("skill").pipe(
+      Flag.withDescription("Install .agents/skills/forkcheck/SKILL.md"),
+      Flag.withDefault(false)
+    ),
+    agentsMd: Flag.Boolean("agents-md").pipe(
+      Flag.withDescription("Append ForkCheck instructions to AGENTS.md once"),
+      Flag.withDefault(false)
+    ),
+    force: Flag.Boolean("force").pipe(
+      Flag.withDescription("Replace the starter and any requested skill"),
+      Flag.withDefault(false)
+    ),
+  },
+  initProject
+).pipe(Command.withDescription("Create a runnable example.forkcheck.ts"))
+
+const guide = Command.make("guide", {}, () => Console.log(agentGuide.trimEnd())).pipe(
+  Command.withDescription("Print the offline agent skill (alias --agent-guide)")
+)
+
+export const forkcheck = Command.make("forkcheck").pipe(
+  Command.withDescription("Check concurrent JS and TS models. Run forkcheck <file.ts...> [flags] or choose a command."),
+  Command.withExamples([
+    { command: "forkcheck scenario fencing-lock", description: "Reproduce a stale write" },
+    { command: "forkcheck init --skill", description: "Create a starter and install the agent guide" },
+    { command: "forkcheck example.forkcheck.ts", description: "Check the starter" },
+  ]),
+  Command.withSubcommands([check, scenario, list, show, init, guide])
+)
+
+const subcommands = new Set(["check", "scenario", "list", "show", "init", "guide"])
+
+const argumentsOf = (argv: readonly string[]): readonly string[] => {
+  const [first, ...rest] = argv
+
+  if (first === undefined) {
+    return ["--help"]
+  }
+
+  if (first === "--agent-guide") {
+    return ["guide", ...rest]
+  }
+
+  return first.startsWith("-") || subcommands.has(first) ? argv : ["check", ...argv]
+}
+
+export const runForkCheck = (argv: readonly string[], version: string): void => {
+  const program = Command.runWith(forkcheck, { version })(argumentsOf(argv)).pipe(
+    Effect.catchTags({
+      UnknownModelError: (failure) =>
+        diagnostic(failure).pipe(Effect.flatMap(Console.error), Effect.andThen(exit("ERROR"))),
+      ModelFileError: (failure) =>
+        Console.error(`${failure._tag}: ${failure.message}`).pipe(Effect.andThen(exit("ERROR"))),
+      PlatformError: (failure) =>
+        Console.error(`${failure._tag}: ${failure.message}`).pipe(Effect.andThen(exit("ERROR"))),
+    }),
+    Effect.mapError((failure) => (Predicate.isTagged(failure, "VerdictExit") ? failure : new VerdictExit({ code: 3 }))),
+    Effect.provide(ForkCheckNodeLayer)
+  )
+
+  NodeRuntime.runMain(program)
+}

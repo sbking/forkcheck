@@ -1,0 +1,50 @@
+import { Context, Duration, Effect, Layer, Schema } from "effect"
+import type { Types } from "effect"
+import { Runtime } from "forkscript/effect"
+
+import type { VmError } from "./errors.ts"
+import { settleVmResult, VmResult } from "./vm-result.ts"
+
+export interface ExecuteOptions {
+  readonly timeout?: Duration.Input | undefined
+  readonly maxOutputBytes?: number | undefined
+}
+
+const decodeResult = Schema.decodeEffect(VmResult)
+
+const limitsOf = ({ timeout, maxOutputBytes }: ExecuteOptions): Runtime.Limits => {
+  const limits: Types.Mutable<Runtime.Limits> = {}
+
+  if (timeout !== undefined) {
+    const millis = Duration.toMillis(Duration.fromInputUnsafe(timeout))
+
+    if (Number.isFinite(millis)) {
+      limits.timeoutMs = Math.max(1, Math.ceil(millis))
+    }
+  }
+
+  if (maxOutputBytes !== undefined) {
+    limits.maxOutputBytes = maxOutputBytes
+  }
+
+  return limits
+}
+
+export class ForkScriptVm extends Context.Service<
+  ForkScriptVm,
+  {
+    readonly execute: (program: string, options?: ExecuteOptions) => Effect.Effect<unknown, VmError>
+  }
+>()("forkcheck/ForkScriptVm") {
+  static readonly layer: Layer.Layer<ForkScriptVm> = Layer.succeed(
+    ForkScriptVm,
+    ForkScriptVm.of({
+      execute: Effect.fn("ForkScriptVm.execute")(function* execute(program: string, options: ExecuteOptions = {}) {
+        const runtime = Runtime.make({ typescript: false, limits: limitsOf(options) })
+        const result = yield* runtime.execute(program)
+
+        return yield* decodeResult(result).pipe(Effect.orDie, Effect.flatMap(settleVmResult))
+      }),
+    })
+  )
+}

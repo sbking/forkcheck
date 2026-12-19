@@ -1,0 +1,4 @@
+{
+  "ignorePatterns": ["src/guest/search.guest.bundle.ts", "dist/**", "**/target/**"],
+  "categories": { "correctness": "error" }
+}
