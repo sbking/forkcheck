@@ -189,7 +189,132 @@ for (const vm of vms) {
       })
     }
 
+    it("observes mutations to a thrown object in the same schedule as its I/O callbacks", async () => {
+      const source = `export default c => {
+        try {
+          c.exploreAsync(async () => {
+            const a = { x: 0 }
+            c.io("one", () => a.x = 1)
+            c.io("two", () => a.x = 2)
+            throw a
+          }, () => null)
+        } catch (e) { c.assert(e.x !== 2, "bug") }
+      }`
+      const run = await checkSource(source, { vm, findAll: true })
+      assert.equal(run.status, "COUNTEREXAMPLE")
+      assert.equal(run.metrics.completed, 1)
+      assert.lengthOf(run.counterexamples, 1)
+      const [failure] = run.counterexamples
+      assert.isDefined(failure)
+      assert.equal(failure.message, "bug")
+      assert.deepEqual(failure.branchPath.map(Number), [0])
+      assert.deepEqual((await replay(source, failure.decisions, { vm })).counterexamples, [failure])
+    })
+
+    it("refuses malformed scheduler input even inside a model catch", async () => {
+      for (const [args, error] of [
+        ["null, () => null", /expects a function/],
+        ['async () => 1, () => null, { microtaskOrder: "random" }', /order must be fifo or adversarial/],
+      ] as const) {
+        const source = `export default c => { try { c.exploreAsync(${args}) } catch {} }`
+        await expect(checkSource(source, { vm })).rejects.toThrow(error)
+      }
+    })
+
+    it("keeps a model exception catchable even when its message matches the scheduler", async () => {
+      for (const prefix of ["", "async"]) {
+        const source = `export default c => {
+          try {
+            c.exploreAsync(${prefix} () => { throw Error("did not settle") }, () => null)
+          } catch (e) { c.assert(false, e.message) }
+        }`
+        const result = await checkSource(source, { vm })
+        assert.equal(result.counterexamples[0]?.message, "did not settle")
+        assert.deepEqual((await replay(source, [0, 0], { vm })).counterexamples, result.counterexamples)
+      }
+    })
+
+    for (const unsettledFirst of [true, false]) {
+      it(`propagates an unsettled ${unsettledFirst ? "first" : "second"} schedule past a guest catch`, async () => {
+        const tasks = ['c.io("a", () => 0)', 'c.io("b", () => 1)']
+        if (!unsettledFirst) tasks.reverse()
+        const source = `export default c => {
+          try {
+            c.exploreAsync(async () => {
+              const v = await Promise.race([${tasks.join(", ")}])
+              if (!v) await new Promise(() => {})
+              return 1
+            }, () => "bug")
+          } catch {}
+        }`
+        await expect(checkSource(source, { vm })).rejects.toThrow(/did not settle/)
+        const pick = unsettledFirst ? 1 : 0
+        const settled = await replay(source, [pick, 2, pick + 1, pick], { vm })
+        assert.equal(settled.counterexamples[0]?.message, "bug")
+        await expect(replay(source, [1 - pick, 2, 2 - pick, 1 - pick], { vm })).rejects.toThrow(/did not settle/)
+        const queued = source
+          .replace("try {", 'if (!c.maybe("run")) return; try {')
+          .replace("catch {}", 'catch (e) { e.message = "edited"; c.maybe("recovery") }')
+        await expect(checkSource(queued, { vm })).rejects.toThrow(/did not settle/)
+      })
+    }
+
+    const caughtAssertion = 'export default c => { try { c.assert(false, "bug") } catch { c.maybe("recovery") } }'
+    const caughtChoice = 'export default c => { try { c.maybe("a") } catch { c.choose("recovery", [0, 1, 2]) } }'
+    const caughtSchedule = `export default c => {
+      c.spawn("a", () => {})
+      c.spawn("b", () => {})
+      try { c.join() } catch { c.choose("recovery", [0, 1, 2]) }
+    }`
+    const caughtAsync = `export default c => {
+      try {
+        c.exploreAsync(async () => Promise.race([c.io("a", () => 1), c.io("b", () => 2)]), () => null)
+      } catch { c.maybe("recovery") }
+    }`
+
+    it("ends caught failures once and refuses invalid replay decisions before recovery", async () => {
+      const run = await checkSource(caughtAssertion, { vm, findAll: true })
+      assert.equal(run.status, "COUNTEREXAMPLE")
+      assert.equal(run.metrics.completed, 0)
+      assert.equal(run.metrics.choiceForks, 0)
+      assert.equal(run.counterexamples[0]?.message, "bug")
+      assert.deepEqual((await replay(caughtAssertion, [], { vm })).counterexamples, run.counterexamples)
+      await expect(replay(caughtAssertion, [0], { vm })).rejects.toThrow(/expected replay length/)
+      await expect(replay(caughtChoice, [2], { vm })).rejects.toThrow(/Invalid replay decision/)
+      await expect(replay(caughtSchedule, [2], { vm })).rejects.toThrow(/Invalid replay decision/)
+      await expect(replay(caughtAsync, [0], { vm })).rejects.toThrow(/Invalid async replay/)
+      await expect(replay(caughtAsync, [2, 2, 3, 2], { vm })).rejects.toThrow(/Invalid replay microtask/)
+      for (const bad of [-1, 0.5])
+        await expect(replay(caughtChoice, [bad], { vm })).rejects.toThrow(/Invalid branch path/)
+    })
+
     for (const op of ["inspectPath", "expandPrefix", "probePrefix"] as const) {
+      it(`${op} cannot recover from invalid paths or scheduler failures`, async () => {
+        const run = (source: string, path: number[], maxBranches = 10) =>
+          Effect.runPromise(
+            ForkCheckEngine.use((engine): Effect.Effect<unknown, CheckError> =>
+              engine[op](source, path, { vm, maxBranches })
+            ).pipe(Effect.provide(ForkCheckNodeLayer))
+          )
+        await expect(run(caughtAssertion, [0])).rejects.toThrow(/Surplus branch index/)
+        await expect(run(caughtChoice, [2])).rejects.toThrow(/Unavailable choice index 2/)
+        await expect(run(caughtChoice, [0, 1])).rejects.toThrow(/Surplus branch index/)
+        await expect(run(caughtSchedule, [2])).rejects.toThrow(/Unavailable schedule index 2/)
+        await expect(run(caughtAsync, [1], 1)).rejects.toThrow(/Unavailable async index 1/)
+        await expect(run(caughtAssertion.replace('c.assert(false, "bug")', "c.assume(false)"), [0])).rejects.toThrow(
+          /Surplus branch index/
+        )
+        for (const bad of [-1, 0.5]) await expect(run(caughtChoice, [bad])).rejects.toThrow(/Invalid branch path/)
+        const unsettled =
+          "export default c => { try { c.exploreAsync(async () => new Promise(() => {}), () => null) } catch {} }"
+        await expect(run(unsettled, [])).rejects.toThrow(/did not settle/)
+        const result = await run(caughtAssertion, [])
+        if (op === "inspectPath")
+          expect(result).toMatchObject({ data: { terminal: { kind: "fail", message: "bug" }, spine: [] } })
+        if (op === "expandPrefix") expect(result).toMatchObject({ nodes: [{ kind: "fail", message: "bug" }] })
+        if (op === "probePrefix") expect(result).toMatchObject({ status: "COUNTEREXAMPLE" })
+      })
+
       it(`${op} rejects unavailable and surplus branch indices`, async () => {
         const source = `export default c => c.exploreAsync(
           async () => Promise.race([c.io("a", () => 1), c.io("b", () => 2)]), () => null)`

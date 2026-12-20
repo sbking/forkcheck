@@ -25,19 +25,45 @@ import type {
 
 declare const Fx: FxGlobal
 
-/** A missing suffix selects the first option. A supplied index must name an actual child. */
-export function pathIndex(
-  path: number[],
-  depth: number,
-  fork?: { kind: ForkKind; optionCount: number },
-): number {
-  if (depth >= path.length) return 0
-  const index = path[depth]
-  if (!fork) throw new Error(`Surplus branch index ${index} after terminal depth ${depth}.`)
-  if (index === undefined || !Number.isSafeInteger(index) || index < 0 || index >= fork.optionCount) {
-    throw new Error(`Unavailable ${fork.kind} index ${index} at depth ${depth}. Found ${fork.optionCount} options.`)
+export interface SearchGuard {
+  readonly check: () => void
+  readonly fatal: (message: string) => never
+  readonly pathIndex: (path: number[], depth: number, fork?: { kind: ForkKind; optionCount: number }) => number
+}
+
+/**
+ * Keep the first engine failure outside both the model's catch blocks and the
+ * rewindable search worlds. Only the driver throws the original with its
+ * call stack. Give guest code a separate error that it can safely mutate.
+ * The boundary also covers continuations resumed later from a driver's queue.
+ */
+export function withSearchGuard<T>(run: (guard: SearchGuard) => T): T {
+  const failure = Fx.shared<Error | null>(null)
+  const check = () => {
+    if (failure.value !== null) throw new Error(failure.value.message)
   }
-  return index
+  const fatal = (message: string): never => {
+    if (failure.value === null) failure.value = new Error(message)
+    throw new Error(failure.value.message)
+  }
+  const pathIndex: SearchGuard["pathIndex"] = (path, depth, fork) => {
+    check()
+    if (depth >= path.length) return 0
+    const next = path[depth]
+    if (!fork) return fatal(`Surplus branch index ${next} after terminal depth ${depth}.`)
+    if (next === undefined || !Number.isSafeInteger(next) || next < 0 || next >= fork.optionCount) {
+      return fatal(`Unavailable ${fork.kind} index ${next} at depth ${depth}. Found ${fork.optionCount} options.`)
+    }
+    return next
+  }
+  let result: T
+  try {
+    result = run({ check, fatal, pathIndex })
+  } catch (error) {
+    throw failure.value ?? error
+  }
+  if (failure.value !== null) throw failure.value
+  return result
 }
 
 /**
@@ -45,7 +71,7 @@ export function pathIndex(
  * reports each fork and outcome. Call it inside `Fx.use(Fx.handler(Search, ...)).run(...)` with a `prune`
  * clause that calls `k.abort()`, so every allocation here is per branch.
  */
-export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: SessionHooks): void {
+export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: SearchGuard, hooks: SessionHooks): void {
   const Actor = defineActorEffect()
   const fibers: Array<GuestFiber> = []
   /** Every spawned actor's frame, in spawn order (its index is its `actorId`), finished ones included. */
@@ -57,6 +83,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   let activeJoin: number | null = null
   let insideAsync = false
   const requireOuter = () => {
+    guard.check()
     if (insideAsync) throw new Error("Only check.io is available inside exploreAsync. Make choices outside and return failures from the verdict.")
   }
   let stateReader: (() => unknown) | null = null
@@ -108,6 +135,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   }
 
   const fork = (request: ForkRequest): number => {
+    guard.check()
     // This local is captured in the continuation. Resume every sibling at its own
     // branch point, including when another branch ran first on a different layer.
     const cursor = Fx.randomState()
@@ -163,9 +191,14 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   }
 
   const fail = (message: string, line: number): never => {
-    const snapshot = session.snapshot()
-    record(snapshot === undefined ? { kind: "assert", message } : { kind: "assert", message, snapshot }, line)
-    hooks.fail(message, session)
+    try {
+      const snapshot = session.snapshot()
+      record(snapshot === undefined ? { kind: "assert", message } : { kind: "assert", message, snapshot }, line)
+      hooks.fail(message, session)
+    } catch (error) {
+      // A failed snapshot or terminal validation must not let the model resume a failed assertion.
+      return guard.fatal(error instanceof Error ? error.message : "Unable to record assertion failure")
+    }
     return abort()
   }
 
@@ -174,12 +207,29 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
    * parked, while a blocked ordinary actor fails the branch as a deadlock on `line` (the `join()`, or 0 after the
    * model).
    */
-  const drainFibers = (line: number, site = line): void => {
+  const drainFibers = (line: number, site: number): void => {
+    // A parked predicate is model code too. It runs before any actor is selected.
+    const previousJoin = activeJoin
+    activeJoin = site
+    try {
+      dispatch(line, site)
+    } finally {
+      activeJoin = previousJoin
+    }
+  }
+
+  const dispatch = (line: number, site: number): void => {
     while (fibers.length > 0) {
       const runnable: Array<number> = []
       for (let i = 0; i < fibers.length; i++) {
         const fiber = fibers[i]
-        if (fiber !== undefined && (!fiber.condition || fiber.condition())) runnable.push(i)
+        if (fiber === undefined) continue
+        if (fiber.condition) {
+          const ready = fiber.condition()
+          guard.check()
+          if (!ready) continue
+        }
+        runnable.push(i)
       }
       if (runnable.length === 0) {
         const blocked: Array<string> = []
@@ -224,27 +274,25 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
       if (fiber === undefined) return
       const previousActor = currentActor
       const previousFrame = currentFrame
-      const previousJoin = activeJoin
       currentActor = fiber.actor
       currentFrame = fiber.frame
-      activeJoin = site
       fiber.frame.status = "running"
       try {
         fiber.resume()
+        guard.check()
       } finally {
         currentActor = previousActor
         currentFrame = previousFrame
-        activeJoin = previousJoin
       }
     }
   }
 
   const spawnAt = (line: number, actor: string, body: () => void, options?: SpawnOptions, site = line) => {
+    enter(line)
     if (typeof body !== "function") throw new Error(`spawn("${actor}") expects a function body`)
     if (options !== undefined && (typeof options !== "object" || options === null)) {
       throw new Error(`spawn("${actor}", body, options) expects an options object`)
     }
-    enter(line)
     const daemon = options?.daemon === true
     noteActor(actor)
     const frame: ActorFrame = {
@@ -298,8 +346,8 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   }
 
   const yieldAt = (line: number, event?: string, detail?: unknown, site = line) => {
-    if (currentFrame === null) throw new Error("yield() can only be called inside a spawned actor")
     enter(line)
+    if (currentFrame === null) throw new Error("yield() can only be called inside a spawned actor")
     const encoded = detail === undefined ? undefined : safeEncodeJson(detail)
     if (encoded !== undefined && isPlainObject(detail)) currentFrame.locals = encoded
     currentFrame.site = site
@@ -309,8 +357,8 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   }
 
   const waitUntilAt = (line: number, condition: () => boolean, site = line) => {
-    if (currentFrame === null) throw new Error("waitUntil() can only be called inside a spawned actor")
     enter(line)
+    if (currentFrame === null) throw new Error("waitUntil() can only be called inside a spawned actor")
     while (!condition()) {
       currentFrame.site = site
       currentFrame.status = "waiting"
@@ -319,9 +367,9 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   }
 
   const localsAt = (line: number, vars: Record<string, unknown>) => {
+    enter(line)
     if (currentFrame === null) throw new Error("locals() can only be called inside a spawned actor")
     if (!isPlainObject(vars)) throw new Error("locals(...) expects a plain object of variables")
-    enter(line)
     currentFrame.locals = safeEncodeJson(vars)
   }
 
@@ -334,10 +382,10 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   }
 
   const chooseAt = <T>(line: number, label: string, options: ReadonlyArray<T>, site = line): T => {
+    enter(line)
     if (!Array.isArray(options) || options.length === 0) {
       throw new Error(`choose("${label}") requires at least one option`)
     }
-    enter(line)
     if (stateReader !== null) visitState("choice", site, label)
     if (options.length === 1) return options[0] as T
     const index = fork({
@@ -363,6 +411,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   }
 
   const io = <T>(label: string, resolve: () => T): Promise<Awaited<T>> => {
+    guard.check()
     if (!insideAsync) throw new Error("check.io can only be called inside exploreAsync.")
     if (typeof label !== "string" || !label || typeof resolve !== "function") {
       throw new Error("check.io expects a nonempty label and a callback.")
@@ -385,9 +434,10 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
     options?: ExploreAsyncOptions,
     site = line,
   ) => {
-    const maxBranches = options?.maxBranches ?? hooks.maxBranches
-    if (!Number.isSafeInteger(maxBranches) || maxBranches < 1) throw new Error("Invalid maxBranches")
     enter(line)
+    if (typeof fn !== "function") return guard.fatal("exploreAsync expects a function as its first argument.")
+    const maxBranches = options?.maxBranches ?? hooks.maxBranches
+    if (!Number.isSafeInteger(maxBranches) || maxBranches < 1) return guard.fatal("Invalid maxBranches")
 
     if (stateReader !== null) visitState("async", site)
     const replay = hooks.replayAsync?.(session)
@@ -395,15 +445,21 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
       (replay?.schedule.length && !replay.fifoTasks ? "adversarial" : "fifo")
     const fifoTasks = order === "fifo" && (replay?.schedule.length ?? 0) > 0
     if (replay && (replay.index >= (options?.maxBranches ?? Number.MAX_SAFE_INTEGER) ||
-        fifoTasks !== replay.fifoTasks)) throw new Error("Invalid async replay schedule")
+        fifoTasks !== replay.fifoTasks)) return guard.fatal("Invalid async replay schedule")
     // The ordinal labels the branch. The picks alone drive the scheduler. In DFS
     // the first leaf takes only zeroes and each skipped sibling has at least one leaf.
     if (replay && ((replay.index === 0) !== replay.schedule.every(pick => pick === 0) ||
       replay.index < replay.schedule.reduce((sum, pick) => sum + pick, 0))) {
-      throw new Error("Invalid replay microtask schedule")
+      return guard.fatal("Invalid replay microtask schedule")
     }
     const collect = () => {
-      const report = Fx.explorePromisesReport(fn, {
+      // A synchronous throw from the model is also a guest rejection. Only
+      // scheduler failures should escape the report itself.
+      const invoke = () => {
+        try { return fn() }
+        catch (reason) { return Promise.reject(reason) }
+      }
+      const report = Fx.explorePromisesReport(invoke, {
         maxBranches, order, trace: hooks.observe,
         ...(replay ? { replay: replay.schedule } : {}),
       })
@@ -430,8 +486,13 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
     }
     const runRegion = () => {
       insideAsync = true
-      try { return collect() }
-      finally { insideAsync = false }
+      try {
+        return collect()
+      } catch (error) {
+        return guard.fatal(error instanceof Error ? error.message : "Promise exploration failed")
+      } finally {
+        insideAsync = false
+      }
     }
     const { jobs, values } = runRegion()
     const index = fork({
@@ -449,7 +510,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
     })
     const leaf = replay ? 0 : index
     const outcome = jobs.value[leaf]
-    if (outcome === undefined) throw new Error("Missing async outcome")
+    if (outcome === undefined) return guard.fatal("Missing async outcome")
     Fx.restoreRandomState(outcome.randomState)
     const value = values.value[leaf] as T
     const schedule = outcome.schedule.slice()
@@ -511,6 +572,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
     declare readonly line: number
     declare readonly site: number
     constructor(line: number, site = line) {
+      guard.check()
       this.line = line
       this.site = site
     }
@@ -604,8 +666,10 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   if (isThenable(modelFn(api))) {
     throw new Error("Top-level model must be synchronous; use spawn() + yield() or exploreAsync()")
   }
+  guard.check()
   // Implicit join and completion are unique synthetic program counters.
   drainFibers(0, -1)
   if (stateReader !== null) visitState("complete", -2)
+  guard.check()
   hooks.pass(session)
 }

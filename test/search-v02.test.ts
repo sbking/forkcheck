@@ -133,6 +133,41 @@ for (const vm of vms) {
       })
     }
 
+    for (const [kind, action] of [
+      ["step", 'c.step("poll")'],
+      ["choice", 'c.maybe("poll")'],
+      ["async", "c.exploreAsync(async () => 1, () => null)"],
+    ] as const) {
+      for (const [site, joins] of [
+        ["sequential", 'c.join(); c.join(); c.assert(false, "reached")'],
+        ["destructured", 'const { join } = c; join(); join(); c.assert(false, "reached")'],
+        ["implicit", "c.join(); returned = true"],
+      ] as const) {
+        it(`keeps the ${site} join when rechecking a parked ${kind} predicate`, async () => {
+          const source = model(`
+            let returned = false
+            c.stateKey(() => 0)
+            c.spawn("d", () => c.waitUntil(() => {
+              ${action}
+              if (returned) c.assert(false, "reached")
+              return false
+            }), { daemon: true })
+            ${joins}
+          `)
+          const result = await checkSource(source, { vm })
+          assert.equal(result.status, "COUNTEREXAMPLE")
+          const [failure] = result.counterexamples
+          assert.isDefined(failure)
+          assert.equal(failure.message, "reached")
+          assert.lengthOf(
+            failure.trace.filter((event) => event.kind === kind),
+            3
+          )
+          assert.deepEqual((await replay(source, failure.decisions, { vm })).counterexamples, [failure])
+        })
+      }
+    }
+
     it("distinguishes the implicit join from an earlier explicit join", async () => {
       const source = model(`
         let open = false

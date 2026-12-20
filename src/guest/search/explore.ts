@@ -1,7 +1,7 @@
 import type { Continuation, FxGlobal } from "forkscript/effect"
 
 import { defineSearchEffect } from "./effects.ts"
-import { pathIndex, runModel } from "./kernel.ts"
+import { runModel, type SearchGuard, withSearchGuard } from "./kernel.ts"
 import type { ExploreConfig, ForkKind, QueuedBranch, Session, TraceEvent } from "./types.ts"
 
 declare const Fx: FxGlobal
@@ -15,9 +15,23 @@ declare const Fx: FxGlobal
  * search at a branch path; `replayDecisions` replays one branch exactly.
  */
 export function explore(config: ExploreConfig, loadModel: () => unknown) {
+  return withSearchGuard((guard) => runExplore(config, loadModel, guard))
+}
+
+function runExplore(config: ExploreConfig, loadModel: () => unknown, guard: SearchGuard) {
   const Search = defineSearchEffect()
   const replay = config.replayDecisions
   const prefix = config.prefix
+
+  const validateTerminal = (session: Session, failed = false) => {
+    guard.pathIndex(prefix, session.branchPath.length)
+    const consumed = session.decisions.length
+    if (replay !== null && consumed !== replay.length) {
+      guard.fatal(failed
+        ? `Assertion failed at decision ${consumed}, expected replay length ${replay.length}`
+        : `Unused replay decisions: consumed ${consumed} of ${replay.length}`)
+    }
+  }
 
   const coverage = Fx.shared({ fifo: false, adversarial: false, deterministic: 0 })
   const metrics = Fx.shared({
@@ -162,8 +176,8 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
         const { kind, optionCount, replayCursor, depth, parentNodeId, statId, path } = request
         if (replay !== null) {
           const next = replay[replayCursor]
-          if (next === undefined || next < 0 || next >= optionCount) {
-            throw new Error(`Invalid replay decision at index ${replayCursor}: got ${next} for ${optionCount} options`)
+          if (next === undefined || !Number.isSafeInteger(next) || next < 0 || next >= optionCount) {
+            return guard.fatal(`Invalid replay decision at index ${replayCursor}: got ${next} for ${optionCount} options`)
           }
           resumeFork(k, optionCount, next)
           return
@@ -183,7 +197,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
           return
         }
         if (depth < prefix.length) {
-          resumeFork(k, optionCount, pathIndex(prefix, depth, request))
+          resumeFork(k, optionCount, guard.pathIndex(prefix, depth, request))
           return
         }
         const item: QueuedBranch = { continuation: k, optionCount, kind, statId }
@@ -206,7 +220,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
     let statId = 0
     let nodeId = rootNodeId
 
-    runModel(Search, loadModel, {
+    runModel(Search, loadModel, guard, {
       observe: true,
       asyncCoverage: (order, deterministic) => {
         coverage.value[order] = true
@@ -295,8 +309,9 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
               const index = replay[offset]
               const length = replay[offset + 1]
               const start = offset + 2
-              if (index === undefined || length === undefined || length > replay.length - start) {
-                throw new Error("Invalid async replay schedule")
+              if (index === undefined || !Number.isSafeInteger(index) || index < 0 ||
+                  length === undefined || !Number.isSafeInteger(length) || length < 0 || length > replay.length - start) {
+                return guard.fatal("Invalid async replay schedule")
               }
               const fifoTasks = length > 1 && replay[start] === index + 1
               return { index, fifoTasks, schedule: replay.slice(start + (fifoTasks ? 1 : 0), start + length) }
@@ -311,12 +326,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
         )
       },
       fail: (message, session) => {
-        pathIndex(prefix, session.branchPath.length)
-        if (replay !== null && session.decisions.length !== replay.length) {
-          throw new Error(
-            `Assertion failed at decision ${session.decisions.length}, expected replay length ${replay.length}`,
-          )
-        }
+        validateTerminal(session, true)
         const branchPath = session.branchPath.slice()
         countOutcome(recordedId, STAT_FAIL, branchPath)
         const key = JSON.stringify([session.decisions, message])
@@ -349,7 +359,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
         }
       },
       prune: (session) => {
-        pathIndex(prefix, session.branchPath.length)
+        validateTerminal(session)
         metrics.value.assumptionsPruned++
         countOutcome(recordedId, STAT_PRUNED, null)
         addTreeNode({
@@ -362,10 +372,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
         })
       },
       pass: (session) => {
-        pathIndex(prefix, session.branchPath.length)
-        if (replay !== null && session.decisions.length !== replay.length) {
-          throw new Error(`Unused replay decisions: consumed ${session.decisions.length} of ${replay.length}`)
-        }
+        validateTerminal(session)
         metrics.value.completed++
         if (firstPass.value === null) firstPass.value = JSON.stringify(session.branchPath)
         countOutcome(recordedId, STAT_PASS, null)

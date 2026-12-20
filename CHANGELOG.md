@@ -2,6 +2,8 @@
 
 ## 0.2 (unreleased)
 
+- State reduction now distinguishes the enclosing join when rechecking parked actors. Invalid paths and unsettled async schedules stop the search even if the model catches the error. Ordinary Promise rejections remain catchable on their own branch.
+
 ### Migrating from 0.1
 
 - `exploreAsync` drains ready Promise jobs in **FIFO** order by default. A race between two already fulfilled promises now has one winner. Model competing external completions with `await check.io("read", () => value)`. For the old stress search, use `--microtask-order adversarial` or set `microtaskOrder` on the call. A per-call setting takes precedence. Adversarial findings can include impossible JavaScript job orders.

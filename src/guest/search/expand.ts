@@ -1,7 +1,7 @@
 import type { Continuation, FxGlobal } from "forkscript/effect"
 
 import { defineSearchEffect } from "./effects.ts"
-import { pathIndex, runModel } from "./kernel.ts"
+import { runModel, type SearchGuard, withSearchGuard } from "./kernel.ts"
 import type { ExpandConfig, Session } from "./types.ts"
 
 declare const Fx: FxGlobal
@@ -12,6 +12,10 @@ declare const Fx: FxGlobal
  * fork always expands.
  */
 export function expandPrefix(config: ExpandConfig, loadModel: () => unknown) {
+  return withSearchGuard((guard) => runExpandPrefix(config, loadModel, guard))
+}
+
+function runExpandPrefix(config: ExpandConfig, loadModel: () => unknown, guard: SearchGuard) {
   const Search = defineSearchEffect()
   const prefix = config.prefix
   const order = Fx.shared<Array<string>>([])
@@ -45,7 +49,7 @@ export function expandPrefix(config: ExpandConfig, loadModel: () => unknown) {
   }
 
   const leaf = (session: Session, patch: Record<string, unknown>) => {
-    pathIndex(prefix, session.branchPath.length)
+    guard.pathIndex(prefix, session.branchPath.length)
     upsert(session.branchPath, { ...patch, expanded: true })
   }
 
@@ -55,7 +59,7 @@ export function expandPrefix(config: ExpandConfig, loadModel: () => unknown) {
       branch(request, k): void {
         const { optionCount, depth } = request
         if (depth < prefix.length) {
-          k.resume(pathIndex(prefix, depth, request))
+          k.resume(guard.pathIndex(prefix, depth, request))
           return
         }
         queue.value.push({ continuation: k, optionCount })
@@ -65,7 +69,7 @@ export function expandPrefix(config: ExpandConfig, loadModel: () => unknown) {
       },
     }),
   ).run(() => {
-    runModel(Search, loadModel, {
+    runModel(Search, loadModel, guard, {
       maxBranches: config.maxBranches,
       microtaskOrder: config.microtaskOrder,
       observe: false,

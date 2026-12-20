@@ -1,7 +1,7 @@
 import type { FxGlobal } from "forkscript/effect"
 
 import { defineSearchEffect } from "./effects.ts"
-import { pathIndex, runModel } from "./kernel.ts"
+import { runModel, type SearchGuard, withSearchGuard } from "./kernel.ts"
 import type { InspectConfig, Session } from "./types.ts"
 
 declare const Fx: FxGlobal
@@ -11,6 +11,10 @@ declare const Fx: FxGlobal
  * options, the steps and watched state between forks, how the branch ended, and its full trace.
  */
 export function inspectPath(config: InspectConfig, loadModel: () => unknown) {
+  return withSearchGuard((guard) => runInspectPath(config, loadModel, guard))
+}
+
+function runInspectPath(config: InspectConfig, loadModel: () => unknown, guard: SearchGuard) {
   const Search = defineSearchEffect()
   const result = Fx.shared<string | null>(null)
 
@@ -24,7 +28,7 @@ export function inspectPath(config: InspectConfig, loadModel: () => unknown) {
   ).run(() => {
     const spine: Array<unknown> = []
     const finish = (session: Session, kind: string, message: string) => {
-      if (kind !== "truncated") pathIndex(config.branchPath, session.branchPath.length)
+      if (kind !== "truncated") guard.pathIndex(config.branchPath, session.branchPath.length)
       const snapshot = session.snapshot()
       result.value = JSON.stringify({
         actors: session.actors,
@@ -41,7 +45,7 @@ export function inspectPath(config: InspectConfig, loadModel: () => unknown) {
       })
     }
 
-    runModel(Search, loadModel, {
+    runModel(Search, loadModel, guard, {
       maxBranches: config.maxBranches,
       microtaskOrder: config.microtaskOrder,
       observe: true,
@@ -55,7 +59,7 @@ export function inspectPath(config: InspectConfig, loadModel: () => unknown) {
           )
           Search.prune()
         }
-        const chosen = pathIndex(config.branchPath, depth, request)
+        const chosen = guard.pathIndex(config.branchPath, depth, request)
         const snapshotBefore = session.snapshot()
         spine.push({
           depth,
