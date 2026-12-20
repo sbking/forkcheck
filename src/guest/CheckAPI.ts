@@ -7,6 +7,13 @@ export interface SpawnOptions {
   readonly daemon?: boolean
 }
 
+export interface ExploreAsyncOptions {
+  /** Defaults to the outer branch limit. */
+  readonly maxBranches?: number
+  /** FIFO follows enqueue order. Adversarial mode can produce schedules impossible in JS. */
+  readonly microtaskOrder?: "fifo" | "adversarial"
+}
+
 /** A model receives this API as its argument. Exploration stops at the configured search limits. */
 export interface CheckAPI {
   /**
@@ -85,13 +92,13 @@ export interface CheckAPI {
   maybe(label: string): boolean
 
   /**
-   * Explore every legal Promise microtask interleaving of an `async` function
-   * via ForkScript's delimited Promise scheduler.
+   * Drain Promise jobs in enqueue order. Choose external completion orders before entering
+   * the callback. The schedule is empty under FIFO and lists ready-job picks in adversarial mode.
    */
   exploreAsync<T>(
     fn: () => Promise<T>,
     check: (value: T, schedule: number[]) => string | null,
-    options?: { maxBranches?: number },
+    options?: ExploreAsyncOptions,
   ): void
 
   /**

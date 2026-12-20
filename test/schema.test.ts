@@ -81,6 +81,10 @@ describe("domain schemas", () => {
       { maxDepth: -1 },
       { maxBranches: 1.5 },
       { strategy: "random" },
+      { nowMs: 8_640_000_000_000_001 },
+      { nowMs: -8_640_000_000_000_001 },
+      { seed: -1 },
+      { seed: Number.MAX_SAFE_INTEGER + 1 },
       { vm: "go" },
     ]) {
       assert.isTrue(Exit.isFailure(decode(bad)), JSON.stringify(bad))

@@ -158,7 +158,7 @@ layer(ForkCheckNodeLayer)("ForkCheckEngine", (engineIt) => {
         m.exploreAsync(async () => {
           async function work() { await Promise.resolve() }
           await Promise.all([work(), work()])
-        }, () => null, { maxBranches: 1 })
+        }, () => null, { maxBranches: 1, microtaskOrder: "adversarial" })
       `)
       )
 

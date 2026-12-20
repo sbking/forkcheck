@@ -74,22 +74,19 @@ export function isThenable(value: unknown): boolean {
  * function with no schedule points captures nothing. Returns `[captured, resumed, worlds]`.
  */
 export function scheduleTreeCounts(schedules: ReadonlyArray<ReadonlyArray<number>>): [number, number, number] {
-  const points: Record<string, Array<number>> = {}
-  const keys: Array<string> = []
+  // ForkScript emits leaves in order, depth first. All previously visited ancestors of
+  // this leaf are on the previous path. Their longest common prefix has already been
+  // resumed, and the point where the paths diverge has already been captured.
+  let captured = 0
+  let resumed = 0
+  let previous: ReadonlyArray<number> | undefined
   for (const schedule of schedules) {
-    for (let depth = 0; depth < schedule.length; depth++) {
-      const key = schedule.slice(0, depth).join(",")
-      let resumed = points[key]
-      if (resumed === undefined) {
-        resumed = []
-        points[key] = resumed
-        keys.push(key)
-      }
-      const choice = schedule[depth]
-      if (choice !== undefined && !resumed.includes(choice)) resumed.push(choice)
-    }
+    let shared = 0
+    while (previous && shared < schedule.length && schedule[shared] === previous[shared]) shared++
+    const fresh = schedule.length - shared
+    resumed += fresh
+    captured += previous && fresh > 0 ? fresh - 1 : fresh
+    previous = schedule
   }
-  let resumes = 0
-  for (const key of keys) resumes += points[key]?.length ?? 0
-  return [keys.length, resumes, resumes]
+  return [captured, resumed, resumed]
 }

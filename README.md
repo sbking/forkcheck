@@ -95,11 +95,46 @@ File checks and replays resolve static relative imports such as `./bank`, `./ban
 | `dedup(key)`, `visited(key)`, `stateKey(key)` | Mark an explicit checkpoint and prune duplicate visits. |
 | `exploreAsync(work, verdict, options?)` | Explore an async function’s Promise schedules. Return `null` from the verdict on success or a failure message. |
 
+## Promise order and replay
+
+`check.exploreAsync(work, verdict, { maxBranches, microtaskOrder })` drains Promise jobs in enqueue order by default (`"fifo"`). For example, the first of two already fulfilled promises wins `Promise.race`. Model external arrivals with a choice and deferred promises. This example checks both arrival orders.
+
+```ts
+import type { CheckAPI } from "forkcheck"
+
+export default function model(check: CheckAPI) {
+  const first = check.choose("reply", ["A", "B"])
+  check.exploreAsync(async () => {
+    function gate() {
+      let open!: (value: string) => void
+      const wait = new Promise<string>(resolve => { open = resolve })
+      return { wait, open }
+    }
+    const a = gate(), b = gate()
+    const winner = Promise.race([a.wait, b.wait])
+    if (first === "A") a.open("A")
+    b.open("B")
+    if (first === "B") a.open("A")
+    return await winner
+  }, value => value === first ? null : "Wrong reply won")
+}
+```
+
+Set `microtaskOrder: "adversarial"` to try arbitrary ready-job permutations. This stress test can produce impossible JavaScript executions. Confirm a failure under FIFO with realistic I/O ordering before treating it as a bug. Allocate mutable state inside the callback.
+
+The verdict receives `(value, schedule)`. The numeric schedule is empty for FIFO and contains only choices in adversarial mode. In JSON, `jobIndices` and `jobLocations` cover every dispatch, including forced jobs. Locations use one-based lines and zero-based UTF-16 columns. Jobs without a model location have a null entry. Printed columns start at one.
+
+Use the full decision list for replay. A nonempty legacy schedule implies adversarial mode when the model omits the option. Replaying a late adversarial failure can cost more because the VM traces schedules through the recorded outcome and ForkCheck checks the picks.
+
+Both VMs freeze `Date.now()` and `new Date()` at Unix epoch zero and seed `Math.random()` with zero. Use `--now-ms=1234 --seed 42` or `{ nowMs: 1234, seed: 42 }` for a different clock and stream. Use integral Date-range milliseconds and a nonnegative safe integer seed. Preserve these settings for replay. Timeouts still use real time.
+
 ## Search and exit codes
 
 The default `--strategy iddfs` uses a bounded hybrid. It searches breadth first through six decisions, queues up to 512 continuations per layer, and follows deeper or overflow paths depth first. Use `--strategy bfs` when you need a globally shortest failure and can afford the frontier, or `--strategy dfs` for depth first throughout.
 
-The defaults allow 4,096 branches and 48 decisions per path. `--max-branches` also controls the schedule limit of each `exploreAsync` call. A per-call `{ maxBranches }` overrides that inner limit only. Use `--max-depth`, `--timeout-ms`, and Rust’s `--max-live-objects` to tune the other limits. Use `--all --max-counterexamples 5` to collect up to five failures or `--record-tree --json` for the decision tree.
+The defaults allow 4,096 branches and 48 decisions per path. `--max-branches` also controls the schedule limit of each `exploreAsync` call. A per-call `{ maxBranches }` overrides that inner limit only. Use `--max-depth`, `--timeout-ms`, and `--max-live-objects` to tune the other limits. Use `--all --max-counterexamples 5` to collect up to five failures or `--record-tree --json` for the decision tree.
+
+The Rust search defaults to 4,000,000 live objects. TypeScript checks reachable objects at VM checkpoints when a limit is supplied. Both accept 1 through 4,294,901,759, but their heaps count objects differently. The TypeScript VM also limits pending promises to 10,000. For very large adversarial runs, split independent scenarios or use Rust.
 
 For a finite graph, register a pure reader such as `check.stateKey(() => [step, ones])`. Equal keys must imply identical future behavior. Include relevant locals, inputs, and loop positions, especially when several callers use the same helper. ForkCheck adds the instrumented call site, actor suspension sites, statuses and captured locals. Manual checkpoints use only the supplied key. Use plain acyclic data. A lossy key can hide real failures, so test a known bug before trusting the reduction. `metrics.statesVisited` counts distinct keys, and `metrics.dedupPruned` counts duplicate visits. A shorter path may reopen a state with more depth left. Replay bypasses deduplication.
 
@@ -151,9 +186,10 @@ Run `pnpm run pack:runner` on each target to build its platform-specific npm tar
 
 ## Development
 
-Use a current Node.js 22, 24, or 26 release and the pnpm version pinned in `package.json`.
+This integration uses a sibling `../forkscript` checkout at `45962c7f1243a41e03dfaebed74703cff0ddce9a` for the bundled TS VM and the native crate. Build that checkout with Bun before installing ForkCheck. Use the pnpm version pinned in `package.json`. Packed consumers need only the resulting package and, optionally, the native runner.
 
 ```sh
+(cd ../forkscript && bun install --frozen-lockfile && bun run build)
 pnpm install --frozen-lockfile
 pnpm run check
 pnpm run test:packed

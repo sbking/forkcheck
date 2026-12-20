@@ -14,8 +14,3 @@ export function defineSearchEffect() {
 export function defineActorEffect() {
   return Fx.define<{ yield(condition: (() => boolean) | null): void }>("Actor", { lexical: true })
 }
-
-export function defineMicrotaskEffect() {
-  // Matches ForkScript's built-in named `Fx.Schedule` operation emitted by `Fx.runDelimited`.
-  return Fx.define<{ Schedule(readyCount: number): number }>("Fx")
-}

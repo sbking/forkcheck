@@ -1,12 +1,12 @@
 import { Effect } from "effect"
 
-import type { CheckOptionsInput } from "./domain/model.ts"
+import type { CheckOptionsInput, ReplayOptions } from "./domain/model.ts"
 import type { CheckResult } from "./domain/result.ts"
 import { ForkCheckBrowserLayer, SourceCheckEngine } from "./services/source-check-engine.ts"
 
 export { agentGuide, findScenario, formatResult, scenarios, variantOf } from "./public.ts"
 
-export type { CheckAPI, SpawnOptions } from "./public.ts"
+export type { CheckAPI, ExploreAsyncOptions, SpawnOptions } from "./public.ts"
 
 export {
   CheckConfigError,
@@ -37,7 +37,9 @@ export const checkSource = (source: string, options?: CheckOptionsInput): Promis
     SourceCheckEngine.use((engine) => engine.checkSource(source, options)).pipe(Effect.provide(ForkCheckBrowserLayer))
   )
 
-export const replay = (source: string, decisions: readonly number[]): Promise<CheckResult> =>
+export const replay = (source: string, decisions: readonly number[], options?: ReplayOptions): Promise<CheckResult> =>
   Effect.runPromise(
-    SourceCheckEngine.use((engine) => engine.replay(source, decisions)).pipe(Effect.provide(ForkCheckBrowserLayer))
+    SourceCheckEngine.use((engine) => engine.replay(source, decisions, options)).pipe(
+      Effect.provide(ForkCheckBrowserLayer)
+    )
   )

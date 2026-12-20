@@ -5,14 +5,20 @@ import type { Runtime } from "forkscript/effect"
 import type { VmError } from "./errors.ts"
 import { settleVmResult, VmResult } from "./vm-result.ts"
 
-export interface ExecuteOptions {
+export interface VmSettings {
+  readonly seed?: number | undefined
+  readonly nowMs?: number | undefined
+  readonly maxLiveObjects?: number | undefined
+}
+
+export interface ExecuteOptions extends VmSettings {
   readonly timeout?: Duration.Input | undefined
   readonly maxOutputBytes?: number | undefined
 }
 
 const decodeResult = Schema.decodeEffect(VmResult)
 
-const limitsOf = ({ timeout, maxOutputBytes }: ExecuteOptions): Runtime.Limits => {
+const limitsOf = ({ timeout, maxOutputBytes, maxLiveObjects }: ExecuteOptions): Runtime.Limits => {
   const limits: Types.Mutable<Runtime.Limits> = {}
 
   if (timeout !== undefined) {
@@ -26,6 +32,8 @@ const limitsOf = ({ timeout, maxOutputBytes }: ExecuteOptions): Runtime.Limits =
   if (maxOutputBytes !== undefined) {
     limits.maxOutputBytes = maxOutputBytes
   }
+
+  if (maxLiveObjects !== undefined) limits.maxLiveObjects = maxLiveObjects
 
   return limits
 }
@@ -41,7 +49,11 @@ export class ForkScriptVm extends Context.Service<
     ForkScriptVm.of({
       execute: Effect.fn("ForkScriptVm.execute")(function* execute(program: string, options: ExecuteOptions = {}) {
         const { Runtime } = yield* Effect.promise(() => import("forkscript/effect"))
-        const runtime = Runtime.make({ typescript: false, limits: limitsOf(options) })
+        const runtime = Runtime.make({
+          typescript: false,
+          deterministic: { nowMs: options.nowMs ?? 0, seed: options.seed ?? 0 },
+          limits: limitsOf(options),
+        })
         const result = yield* runtime.execute(program)
 
         return yield* decodeResult(result).pipe(Effect.orDie, Effect.flatMap(settleVmResult))

@@ -40,9 +40,9 @@ export const exactCounterCases: readonly ExactCounterCase[] = [
       "    const task = async (n) => { await null; log.push(n) }",
       "    await Promise.all([task(1), task(2)])",
       "    return log.join(',')",
-      "  }, (value) => (value === '2,1' ? 'reordered' : null))"
+      "  }, (value) => (value === '2,1' ? 'reordered' : null), { microtaskOrder: 'adversarial' })"
     ),
-    counters: { search: [7, 14, 14], replay: [5, 4, 3], probe: { prefix: [0], counters: [6, 11, 11] } },
+    counters: { search: [7, 14, 14], replay: [7, 9, 8], probe: { prefix: [0], counters: [6, 11, 11] } },
   },
   {
     name: "bounded async schedule with two ready jobs",
@@ -50,7 +50,7 @@ export const exactCounterCases: readonly ExactCounterCase[] = [
       "  m.exploreAsync(async () => {",
       "    const task = async () => { await null }",
       "    await Promise.all([task(), task()])",
-      "  }, () => null, { maxBranches: 1 })"
+      "  }, () => null, { maxBranches: 1, microtaskOrder: 'adversarial' })"
     ),
     counters: { search: [4, 4, 3], probe: { prefix: [0], counters: [4, 4, 3] } },
   },

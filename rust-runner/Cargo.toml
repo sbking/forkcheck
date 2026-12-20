@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-forkscript = "=0.2.0-alpha.1"
+forkscript = { path = "../../forkscript/rust/crates/psychoscript", version = "=0.2.0-alpha.1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

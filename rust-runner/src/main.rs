@@ -16,6 +16,10 @@ struct Request {
 struct Options {
     timeout_ms: NonZeroU64,
     max_live_objects: Option<NonZeroUsize>,
+    #[serde(default)]
+    now_ms: i64,
+    #[serde(default)]
+    seed: u64,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -27,7 +31,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if max_objects.is_some_and(|limit| limit > forkscript::LIMIT_CEILING) {
         return Err("maxLiveObjects exceeds the ForkScript limit".into());
     }
+    let Options { now_ms, seed, .. } = request.options;
+    if now_ms.unsigned_abs() > 8_640_000_000_000_000 || seed > 9_007_199_254_740_991 {
+        return Err("nowMs must be in the Date range and seed must be a safe integer".into());
+    }
     let outcome = Runtime::make()
+        .deterministic(now_ms, seed)
         .limits(Limits {
             max_objects,
             timeout_ms: Some(request.options.timeout_ms.get()),
@@ -61,6 +70,7 @@ mod tests {
         let request: Request =
             serde_json::from_str(r#"{"source":"return 1","options":{"timeoutMs":100}}"#).unwrap();
         assert!(request.options.max_live_objects.is_none());
+        assert_eq!((request.options.now_ms, request.options.seed), (0, 0));
     }
 
     #[test]

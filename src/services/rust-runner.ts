@@ -5,12 +5,12 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process"
 
 import { RustRunnerError } from "../domain/errors/rust-runner-error.ts"
 import type { VmError } from "../runtime/errors.ts"
+import type { VmSettings } from "../runtime/forkscript-vm.ts"
 import { VmBudgetExceededError } from "../runtime/vm-budget-exceeded-error.ts"
 import { settleVmResult, VmResult } from "../runtime/vm-result.ts"
 
-export interface RustExecuteOptions {
+export interface RustExecuteOptions extends VmSettings {
   readonly timeout: Duration.Input
-  readonly maxLiveObjects?: number | undefined
   readonly maxStdoutBytes?: number
   readonly maxStderrBytes?: number
 }
@@ -199,7 +199,12 @@ export class RustRunner extends Context.Service<
         const timeout = Duration.fromInputUnsafe(options.timeout)
         const payload = JSON.stringify({
           source: program,
-          options: { timeoutMs: Duration.toMillis(timeout), maxLiveObjects: options.maxLiveObjects },
+          options: {
+            timeoutMs: Duration.toMillis(timeout),
+            maxLiveObjects: options.maxLiveObjects,
+            seed: options.seed,
+            nowMs: options.nowMs,
+          },
         })
 
         const output = yield* run(payload, options).pipe(

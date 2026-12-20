@@ -205,8 +205,8 @@ importers:
         specifier: 26.6.11
         version: 26.6.11
       forkscript:
-        specifier: 0.2.0-alpha.1
-        version: 0.2.0-alpha.1(effect@4.1.7)
+        specifier: file:../forkscript
+        version: file:../forkscript(effect@4.1.7)
       oxfmt:
         specifier: 0.78.0
         version: 0.78.0
@@ -844,8 +844,8 @@ packages:
       picomatch:
         optional: true
 
-  forkscript@0.2.0-alpha.1:
-    resolution: {integrity: sha512-75d3yZO33MPN9A5ZulRTTw5GsO3NNLvULHrA+T71VCmknwfISwTSB/E1l4B1y0PhGqyjFYZrb8d3TWqEkN0G+g==}
+  forkscript@file:../forkscript:
+    resolution: {directory: ../forkscript, type: directory}
     engines: {bun: '>=1.4', node: '>=24'}
     peerDependencies:
       effect: ^4.1.0
@@ -1506,7 +1506,7 @@ snapshots:
     optionalDependencies:
       picomatch: 4.0.7
 
-  forkscript@0.2.0-alpha.1(effect@4.1.7):
+  forkscript@file:../forkscript(effect@4.1.7):
     dependencies:
       acorn: 8.16.0
     optionalDependencies:

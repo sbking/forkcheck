@@ -10,6 +10,7 @@ import {
   variantOf,
   type CheckAPI,
   type CheckOptionsInput,
+  type ExploreAsyncOptions,
   type CheckResult,
   type Counterexample,
 } from "forkcheck"
@@ -19,12 +20,18 @@ import { CheckResult as ResultSchema, ForkCheckEngine, ForkCheckNodeLayer } from
 export function model(check: CheckAPI) {
   check.spawn("reader", () => check.yield("read"))
   check.join()
+  const asyncOptions: ExploreAsyncOptions = { microtaskOrder: "fifo" }
+  check.exploreAsync(
+    async () => 1,
+    (n) => (n === 1 ? null : "wrong value"),
+    asyncOptions
+  )
 }
 
 const scenario = findScenario("fencing-lock")
 if (!scenario) throw new Error("Missing fencing-lock scenario")
 
-const options: CheckOptionsInput = { vm: "ts", strategy: "bfs" }
+const options: CheckOptionsInput = { vm: "ts", strategy: "bfs", seed: 42, nowMs: 1 }
 const source = variantOf(scenario, "buggy").source
 const result: CheckResult = await checkSource(source, options)
 const failure: Counterexample | undefined = result.counterexamples[0]

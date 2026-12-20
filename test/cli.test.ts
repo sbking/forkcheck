@@ -94,13 +94,13 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
       const source = `export default c => c.exploreAsync(async () => {
         async function task() { await null }
         await Promise.all([task(), task(), task(), task()])
-      }, () => null)`
+      }, () => null, { microtaskOrder: "adversarial" })`
       yield* fs.writeFileString(file, source)
       const cut = yield* runCli([file, "--max-branches", "1025"])
       assert.strictEqual(cut.exitCode, 2, cut.stderr)
       assert.include(cut.stdout, "completed: 1025")
       assert.include(cut.stdout, "maxAsyncBranches=1025 (raise with --max-branches)")
-      yield* fs.writeFileString(file, source.replace("null)", "null, {maxBranches: 2})"))
+      yield* fs.writeFileString(file, source.replace("{ microtaskOrder:", "{ maxBranches: 2, microtaskOrder:"))
       const override = yield* runCli([file, "--max-branches", "25000", "--json"])
       assert.strictEqual(override.exitCode, 2, override.stderr)
       const result = yield* Schema.decodeEffect(Schema.fromJsonString(CheckResult))(override.stdout)
@@ -157,10 +157,11 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
       const timed = yield* runCli([file, "--timeout-ms", "50"])
       assert.strictEqual(timed.exitCode, 3)
       assert.include(timed.stderr, "timeoutMs=50 (raise with --timeout-ms)")
-      if (process.env.FORKCHECK_REQUIRE_RUST === "1") {
-        const limited = yield* runCli(["scenario", "fencing-lock", "--max-live-objects", "2000"])
+      for (const vm of process.env.FORKCHECK_REQUIRE_RUST === "1" ? ["ts", "rust"] : ["ts"]) {
+        const limited = yield* runCli(["scenario", "fencing-lock", "--vm", vm, "--max-live-objects", "100"])
+        assert.include(limited.stderr, "ObjectLimitExceeded")
         assert.strictEqual(limited.exitCode, 3)
-        assert.include(limited.stderr, "maxLiveObjects=2000 (raise with --max-live-objects")
+        assert.include(limited.stderr, "maxLiveObjects=100 (raise with --max-live-objects")
       }
     }).pipe(Effect.scoped)
   )

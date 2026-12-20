@@ -41,7 +41,9 @@ const searchFlags = {
     Flag.withDefault("iddfs")
   ),
   timeoutMs: Flag.Int("timeout-ms").pipe(Flag.withDescription("VM timeout in milliseconds"), Flag.optional),
-  maxLiveObjects: Flag.Int("max-live-objects").pipe(Flag.withDescription("Rust VM live-object limit"), Flag.optional),
+  maxLiveObjects: Flag.Int("max-live-objects").pipe(Flag.withDescription("VM live-object limit"), Flag.optional),
+  seed: Flag.Int("seed").pipe(Flag.withDescription("Math.random seed (default 0)"), Flag.optional),
+  nowMs: Flag.Int("now-ms").pipe(Flag.withDescription("Fixed Unix time in milliseconds (default 0)"), Flag.optional),
   allowVacuous: Flag.Boolean("allow-vacuous").pipe(
     Flag.withDescription("Accept all-pruned searches"),
     Flag.withDefault(false)
@@ -77,6 +79,8 @@ interface SearchFlags {
   readonly strategy: "iddfs" | "bfs" | "dfs"
   readonly allowVacuous: boolean
   readonly maxLiveObjects: Option.Option<number>
+  readonly seed: Option.Option<number>
+  readonly nowMs: Option.Option<number>
   readonly timeoutMs: Option.Option<number>
   readonly maxBranches: Option.Option<number>
   readonly maxDepth: Option.Option<number>
@@ -89,6 +93,8 @@ interface SearchFlags {
 
 const replayOptionsOf = (flags: SearchFlags): ReplayOptions => ({
   vm: flags.vm,
+  ...(Option.isSome(flags.seed) ? { seed: flags.seed.value } : {}),
+  ...(Option.isSome(flags.nowMs) ? { nowMs: flags.nowMs.value } : {}),
   ...(Option.isSome(flags.timeoutMs) ? { timeoutMs: flags.timeoutMs.value } : {}),
   ...(Option.isSome(flags.maxLiveObjects) ? { maxLiveObjects: flags.maxLiveObjects.value } : {}),
 })
@@ -152,9 +158,11 @@ const report = Effect.fnUntraced(function* report(flags: SearchFlags, targets: r
     if (!flags.json) {
       const vm = flags.vm === "auto" ? "" : ` --vm ${flags.vm}`
 
+      const seed = Option.isSome(flags.seed) ? ` --seed ${flags.seed.value}` : ""
+      const clock = Option.isSome(flags.nowMs) ? ` --now-ms=${flags.nowMs.value}` : ""
       const formatted = formatResult(
         result,
-        (decisions) => `forkcheck ${target.command}${vm} --replay ${quoteShellArg(decisions)}`
+        (decisions) => `forkcheck ${target.command}${vm}${seed}${clock} --replay ${quoteShellArg(decisions)}`
       )
 
       yield* Console.log(heading + formatted)

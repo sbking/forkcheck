@@ -13,7 +13,7 @@ export type { Counterexample, TraceEvent } from "./domain/trace.ts"
 
 export { agentGuide, findScenario, formatResult, scenarios, variantOf } from "./public.ts"
 
-export type { CheckAPI, SpawnOptions } from "./public.ts"
+export type { CheckAPI, ExploreAsyncOptions, SpawnOptions } from "./public.ts"
 
 export const checkSource = (source: string, options?: CheckOptionsInput): Promise<CheckResult> =>
   Effect.runPromise(

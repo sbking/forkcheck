@@ -49,7 +49,7 @@ export type TraceEvent =
   | Step
   | ({ kind: "choice"; label: string; index: number; value: string; optionsCount: number } & Located)
   | ({ kind: "schedule"; actor: string; actorId: number; index: number; readyActors: Array<string> } & Located)
-  | ({ kind: "async"; schedule: Array<number>; value: string; jobLocations?: Array<AsyncLocation | null> } & Located)
+  | ({ kind: "async"; schedule: Array<number>; value: string; jobIndices: number[]; jobLocations: Array<AsyncLocation | null> } & Located)
   | ({ kind: "assert"; message: string; snapshot?: Snapshot } & Located)
 
 export interface ForkOption {
@@ -92,7 +92,7 @@ export interface SessionHooks {
   /** Called after a fork's decision and trace event are recorded. */
   readonly forked?: (kind: ForkKind, edgeLabel: string, label: string, session: Session) => void
   /** In replay, the async schedule to drive `exploreAsync` with instead of exploring every interleaving. */
-  readonly replayAsync?: (session: Session) => Array<number> | null
+  readonly replayAsync?: (session: Session) => { index: number; schedule: number[] }
   readonly maxBranches: number
   readonly asyncTruncated?: (limit: number, overridden: boolean) => void
   readonly visit?: (key: string, session: Session) => void
@@ -104,13 +104,9 @@ export interface SessionHooks {
   readonly asyncCounted?: (captured: number, resumed: number, worlds: number) => void
   readonly depthChanged?: (session: Session) => void
   readonly actor?: (name: string) => void
-  /**
-   * A ForkScript continuation was captured (an algebraic effect operation reached a handler) or resumed; `worldForked`
-   * marks a resume at a point with alternatives, a multi-shot resume in its own copy-on-write world.
-   */
+  /** A spawned actor yielded or resumed. */
   readonly captured?: () => void
   readonly resumed?: () => void
-  readonly worldForked?: () => void
   /** An assertion failed; the kernel aborts the branch afterwards. */
   readonly fail: (message: string, session: Session) => void
   /** `check.assume(false)`; the kernel aborts the branch afterwards. */

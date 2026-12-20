@@ -9,7 +9,7 @@ export { formatResult } from "./format-result.ts"
 /** The same offline skill printed by `forkcheck guide`. */
 export const agentGuide: string = guide
 
-export type { CheckAPI, SpawnOptions } from "./guest/CheckAPI.ts"
+export type { CheckAPI, ExploreAsyncOptions, SpawnOptions } from "./guest/CheckAPI.ts"
 
 export { scenarios, variantOf } from "./models/index.ts"
 

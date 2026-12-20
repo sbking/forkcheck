@@ -17,7 +17,7 @@ import { searchGuestSource } from "../guest/search.guest.bundle.ts"
 import type { ExpandConfig, ExploreConfig, GuestOperation, InspectConfig } from "../guest/search.guest.ts"
 import { findScenario, variantOf } from "../models/index.ts"
 import type { ModelCompileError, VmError } from "../runtime/errors.ts"
-import { ForkScriptVm } from "../runtime/forkscript-vm.ts"
+import { ForkScriptVm, type VmSettings } from "../runtime/forkscript-vm.ts"
 import type { ModelFactory } from "../runtime/model-factory.ts"
 import type { SourceLocation } from "../runtime/source-location.ts"
 import { TypeScriptStripper } from "../runtime/typescript-stripper.ts"
@@ -33,6 +33,8 @@ export type CheckError =
   | VmBudgetExceededError
   | RustRunnerError
 
+// Traced adversarial runs can retain thousands of Promise job lists together.
+const rustObjectLimit = 4_000_000
 const guestLineCount = searchGuestSource.split("\n").length
 
 export const modelCallSites: CallSiteHook = {
@@ -182,7 +184,7 @@ export interface SourceChecks<Source = string> {
 
 type ExecuteRust = (
   program: string,
-  options: { readonly timeout: Duration.Duration; readonly maxLiveObjects?: number | undefined }
+  options: VmSettings & { readonly timeout: Duration.Duration }
 ) => Effect.Effect<unknown, VmError | RustRunnerError>
 
 export const sourceCheckOperations = (
@@ -197,38 +199,34 @@ export const sourceCheckOperations = (
       config: ExploreConfig | InspectConfig | ExpandConfig,
       factory: ModelFactory,
       schema: Schema.Decoder<A>,
-      vm: VmKind,
-      timeoutMs: number,
-      maxLiveObjects?: number
+      { vm, timeoutMs, maxLiveObjects, nowMs, seed }: VmSettings & { vm: VmKind; timeoutMs: number }
     ) => {
-      const program = `${searchGuestSource}\nreturn ${operation}(${JSON.stringify(config)}, ${factory.source})`
-      const timeout = Duration.millis(timeoutMs)
-      const ts: Effect.Effect<unknown, VmError | CheckConfigError> =
-        maxLiveObjects === undefined
-          ? tsVm.execute(program, { timeout })
-          : Effect.fail(new CheckConfigError({ message: "maxLiveObjects (--max-live-objects) requires --vm rust" }))
-      const rust = () => executeRust(program, { timeout, maxLiveObjects })
-      const run: Effect.Effect<unknown, VmError | CheckConfigError | RustRunnerError> =
+      // Bind Math inside the search handler, without adding lines to the source map.
+      const load = /\bMath\b/u.test(factory.source)
+        ? `() => (Math => (${factory.source})())(modelMath())`
+        : factory.source
+      const program = `${searchGuestSource}\nreturn ${operation}(${JSON.stringify(config)}, ${load})`
+      const settings = { timeout: Duration.millis(timeoutMs), maxLiveObjects, nowMs, seed }
+      const ts = tsVm.execute(program, settings)
+      const rust = () => executeRust(program, { ...settings, maxLiveObjects: maxLiveObjects ?? rustObjectLimit })
+      const run: Effect.Effect<unknown, VmError | RustRunnerError> =
         vm === "ts"
           ? ts
           : vm === "rust"
             ? rust()
             : rust().pipe(
-                Effect.catchTag(
-                  "RustRunnerError",
-                  (error): Effect.Effect<unknown, VmError | CheckConfigError | RustRunnerError> =>
-                    error.reason === "MissingBinary" ||
-                    error.reason === "Unavailable" ||
-                    error.reason === "UnreadableBinary" ||
-                    error.reason === "SpawnFailed"
-                      ? ts
-                      : Effect.fail(error)
+                Effect.catchTag("RustRunnerError", (error): Effect.Effect<unknown, VmError | RustRunnerError> =>
+                  error.reason === "MissingBinary" ||
+                  error.reason === "Unavailable" ||
+                  error.reason === "UnreadableBinary" ||
+                  error.reason === "SpawnFailed"
+                    ? ts
+                    : Effect.fail(error)
                 )
               )
 
       return run.pipe(
         Effect.mapError((failure) => {
-          if (failure._tag === "CheckConfigError") return failure
           if (failure._tag === "VmBudgetExceededError" && failure.budget === "time") {
             return new VmBudgetExceededError({
               budget: "time",
@@ -238,7 +236,7 @@ export const sourceCheckOperations = (
           if (failure._tag === "VmExecutionError" && failure.kind === "ObjectLimitExceeded") {
             return new VmBudgetExceededError({
               budget: "objects",
-              message: `maxLiveObjects=${maxLiveObjects ?? 2_000_000} (raise with --max-live-objects or use --strategy dfs). ${failure.message}`,
+              message: `ObjectLimitExceeded: maxLiveObjects=${maxLiveObjects ?? rustObjectLimit} (raise with --max-live-objects or use --strategy dfs). ${failure.message}`,
             })
           }
           return toGuestError(failure, factory)
@@ -272,15 +270,7 @@ export const sourceCheckOperations = (
         ...overrides,
       }
 
-      const report = yield* runGuest(
-        "explore",
-        config,
-        factory,
-        GuestExploreReport,
-        options.vm,
-        options.timeoutMs,
-        options.maxLiveObjects
-      )
+      const report = yield* runGuest("explore", config, factory, GuestExploreReport, options)
 
       const counterexamples = yield* pipe(
         report.counterexamples,
@@ -381,7 +371,7 @@ export const sourceCheckOperations = (
             branchPath: [...path],
             maxDepth: options.maxDepth,
           }
-          const guest = yield* runGuest("inspectPath", config, factory, GuestSpineData, options.vm, options.timeoutMs)
+          const guest = yield* runGuest("inspectPath", config, factory, GuestSpineData, options)
 
           return {
             branchPath: path,
@@ -410,14 +400,7 @@ export const sourceCheckOperations = (
             maxDepth: options.maxDepth,
           }
 
-          const nodes = yield* runGuest(
-            "expandPrefix",
-            config,
-            factory,
-            Schema.Array(ExpansionNode),
-            options.vm,
-            options.timeoutMs
-          )
+          const nodes = yield* runGuest("expandPrefix", config, factory, Schema.Array(ExpansionNode), options)
 
           return { prefix: path, nodes }
         })
@@ -440,12 +423,9 @@ export const sourceCheckOperations = (
           const prefixPath = yield* decodePath(prefix)
 
           const options = yield* decodeOptions(CheckOptions, {
-            vm: slice.vm,
+            ...slice,
             strategy: "iddfs",
-            maxBranches: slice.maxBranches,
-            maxDepth: slice.maxDepth,
             maxStatNodes: 4096,
-            timeoutMs: slice.timeoutMs,
           })
 
           const explored = yield* explore(source, options, { replayDecisions: null, prefix: [...prefixPath] })

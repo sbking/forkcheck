@@ -66,7 +66,7 @@ const traceEventLines = (event: TraceEvent, stepNumber: number): string[] => {
           location === null
             ? []
             : [
-                `       job ${event.schedule[index]} at ${location.file ?? "model.ts"}:${location.line}:${location.column + 1}`,
+                `       job ${event.jobIndices?.[index] ?? event.schedule[index] ?? 0} at ${location.file ?? "model.ts"}:${location.line}:${location.column + 1}`,
               ]
         ) ?? []
       return [`     ↳ async schedule [${event.schedule.join(",")}] → ${event.value}${line}`, ...jobs]

@@ -47,6 +47,14 @@ export const Variant = Schema.Literals(["buggy", "fixed"])
 
 export type Variant = typeof Variant.Type
 
+const runtimeOptions = {
+  maxLiveObjects: Schema.optionalKey(PositiveInt.check(Schema.isLessThanOrEqualTo(4_294_901_759))),
+  seed: Schema.optionalKey(Schema.Natural.check(Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER))),
+  nowMs: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: -8_640_000_000_000_000, maximum: 8_640_000_000_000_000 }))
+  ),
+}
+
 // oxlint-disable-next-line eslint/no-redeclare -- an Effect schema and the type it decodes to share one public name
 export const CheckOptions = Schema.Struct({
   vm: VmKind.pipe(Schema.withDecodingDefaultKey(Effect.succeed("auto" as const))),
@@ -55,7 +63,7 @@ export const CheckOptions = Schema.Struct({
   maxDepth: DepthLimit.pipe(Schema.withDecodingDefaultKey(Effect.succeed(48))),
   maxCounterexamples: PositiveInt.pipe(Schema.withDecodingDefaultKey(Effect.succeed(10))),
   allowVacuous: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
-  maxLiveObjects: Schema.optionalKey(PositiveInt.check(Schema.isLessThanOrEqualTo(4_294_901_759))),
+  ...runtimeOptions,
   findAll: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   recordTree: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   maxTreeNodes: PositiveInt.pipe(Schema.withDecodingDefaultKey(Effect.succeed(240))),
@@ -67,10 +75,11 @@ export type CheckOptions = typeof CheckOptions.Type
 
 export type CheckOptionsInput = typeof CheckOptions.Encoded
 
-export type ReplayOptions = Pick<CheckOptionsInput, "vm" | "timeoutMs" | "maxLiveObjects">
+export type ReplayOptions = Pick<CheckOptionsInput, "vm" | "timeoutMs" | keyof typeof runtimeOptions>
 
 // oxlint-disable-next-line eslint/no-redeclare -- an Effect schema and the type it decodes to share one public name
 export const SliceOptions = Schema.Struct({
+  ...runtimeOptions,
   vm: VmKind.pipe(Schema.withDecodingDefaultKey(Effect.succeed("auto" as const))),
   maxDepth: DepthLimit.pipe(Schema.withDecodingDefaultKey(Effect.succeed(48))),
   maxBranches: BranchBudget.pipe(Schema.withDecodingDefaultKey(Effect.succeed(400))),

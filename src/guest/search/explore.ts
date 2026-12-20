@@ -241,9 +241,6 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
       resumed: () => {
         metrics.value.continuationsResumed++
       },
-      worldForked: () => {
-        metrics.value.worldsForked++
-      },
       asyncCounted: (captured, resumed, worlds) => {
         metrics.value.continuationsCaptured += captured
         metrics.value.continuationsResumed += resumed
@@ -285,11 +282,12 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
         : {
             replayAsync: (session: Session) => {
               const offset = session.decisions.length
+              const index = replay[offset]
               const length = replay[offset + 1]
-              if (length === undefined || length > replay.length - offset - 2) {
+              if (index === undefined || length === undefined || length > replay.length - offset - 2) {
                 throw new Error("Invalid async replay schedule")
               }
-              return replay.slice(offset + 2, offset + 2 + length)
+              return { index, schedule: replay.slice(offset + 2, offset + 2 + length) }
             },
           }),
       asyncTruncated: (limit, overridden) =>

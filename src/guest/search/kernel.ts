@@ -1,7 +1,7 @@
 import type { FxGlobal } from "forkscript/effect"
 
-import type { SpawnOptions } from "../CheckAPI.ts"
-import { defineActorEffect, defineMicrotaskEffect } from "./effects.ts"
+import type { ExploreAsyncOptions, SpawnOptions } from "../CheckAPI.ts"
+import { defineActorEffect } from "./effects.ts"
 import {
   encodeValue,
   isPlainObject,
@@ -12,7 +12,6 @@ import {
 } from "./encoding.ts"
 import type {
   ActorFrame,
-  AsyncLocation,
   ForkRequest,
   GuestAPI,
   GuestFiber,
@@ -25,6 +24,23 @@ import type {
 
 declare const Fx: FxGlobal
 
+// ForkScript seeds one PRNG per run. Share the sequence of draws but capture the
+// read position in the search world, so siblings and isolated replays agree.
+export function modelMath(): Math {
+  const draws = Fx.shared<number[]>([])
+  let cursor = 0
+  const math = Object.create(Object.getPrototypeOf(Math), Object.getOwnPropertyDescriptors(Math)) as Math
+  Object.defineProperty(math, "random", {
+    configurable: true,
+    writable: true,
+    value: () => {
+      if (cursor === draws.value.length) draws.value.push(Math.random())
+      return draws.value[cursor++]
+    },
+  })
+  return math
+}
+
 /**
  * Runs one model under `hooks`: builds the `CheckAPI`, runs the model's top level and its actors to completion, and
  * reports each fork and outcome. Call it inside `Fx.use(Fx.handler(Search, ...)).run(...)` with a `prune`
@@ -32,7 +48,6 @@ declare const Fx: FxGlobal
  */
 export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: SessionHooks): void {
   const Actor = defineActorEffect()
-  const Microtask = defineMicrotaskEffect()
   const fibers: Array<GuestFiber> = []
   /** Every spawned actor's frame, in spawn order (its index is its `actorId`), finished ones included. */
   const frames: Array<ActorFrame> = []
@@ -332,7 +347,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
     line: number,
     fn: () => Promise<T>,
     checkFn: (value: T, schedule: Array<number>) => string | null,
-    options?: { maxBranches?: number },
+    options?: ExploreAsyncOptions,
     site = line,
   ) => {
     const maxBranches = options?.maxBranches ?? hooks.maxBranches
@@ -340,70 +355,61 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
     enter(line)
 
     if (stateReader !== null) visitState("async", site)
-    let value: T
-    let schedule: Array<number>
-    let jobLocations: Array<AsyncLocation | null> | undefined
-    const replayed = hooks.replayAsync ? hooks.replayAsync(session) : null
-    if (replayed !== null) {
-      // Replay drives one recorded schedule directly. Its original ordinal can be
-      // larger than the single-branch budget used to run the replay.
-      fork({
-        kind: "async",
-        prompt: "Async microtask schedule",
-        optionCount: options?.maxBranches ?? Number.MAX_SAFE_INTEGER,
-        describe: () => [],
+    const replay = hooks.replayAsync?.(session)
+    // A nonempty pre-v0.2 recording implies adversarial ordering even if the original
+    // model specified no mode. Explicit FIFO always rejects such a recording.
+    const order = options?.microtaskOrder ?? (replay?.schedule.length ? "adversarial" : "fifo")
+    if (replay && (replay.index >= (options?.maxBranches ?? Number.MAX_SAFE_INTEGER) ||
+        (order === "fifo" && (replay.index !== 0 || replay.schedule.length !== 0)))) {
+      throw new Error("Invalid async replay schedule")
+    }
+
+    // Only the traced report exposes registration sites, including uncontested jobs.
+    // On replay, stop at the recorded ordinal and require the complete numeric schedule
+    // to match. A cut after that outcome is intentional, not a truncated search.
+    const collect = () => {
+      const report = Fx.explorePromisesReport(fn, {
+        maxBranches: replay ? replay.index + 1 : maxBranches,
+        order,
+        trace: true,
       })
-      let cursor = 0
-      const replaySchedule = Fx.handler(Microtask, {
-        Schedule(readyCount, k) {
-          if (hooks.captured) hooks.captured()
-          const next = replayed[cursor++]
-          if (next === undefined || next >= readyCount) throw new Error("Invalid replay microtask index")
-          if (hooks.resumed) hooks.resumed()
-          if (readyCount > 1 && hooks.worldForked) hooks.worldForked()
-          return k.resume(next)
-        },
-      })
-      value = Fx.use(replaySchedule).run(() => Fx.runDelimited(fn))
-      if (cursor !== replayed.length) throw new Error("Unused replay microtask indices")
-      schedule = replayed
-    } else {
-      const report = Fx.explorePromisesReport(fn, { maxBranches })
       const outcomes = report.outcomes
       if (outcomes.length === 0) throw new Error("Promise explorer returned no outcomes")
-      if (report.truncated && hooks.asyncTruncated)
+      if (!replay && report.truncated && hooks.asyncTruncated)
         hooks.asyncTruncated(maxBranches, options?.maxBranches !== undefined)
       if (hooks.asyncCounted) {
         const counts = scheduleTreeCounts(outcomes.map((outcome) => outcome.schedule))
         hooks.asyncCounted(counts[0], counts[1], counts[2])
       }
-      const index = fork({
-        kind: "async",
-        prompt: "Async microtask schedule",
-        optionCount: outcomes.length,
-        describe: () =>
-          outcomes.map((outcome, i) => ({
-            index: i,
-            label: `[${outcome.schedule.join(",")}]`,
-            actor: null,
-            isTrue: false,
-            isFalse: false,
-          })),
-      })
-      const outcome = outcomes[index]
-      if (outcome === undefined) throw new Error("Missing async outcome")
-      value = outcome.value
-      schedule = outcome.schedule.slice()
-      // Newer ForkScript reports carry one span per scheduled job. Preserve empty
-      // entries so that indices still align with the replay schedule.
-      type Job = AsyncLocation | { location?: AsyncLocation | null } | null
-      const locations = (report as { jobLocations?: Job[] | Job[][] }).jobLocations
-      const jobs =
-        (outcome as { jobLocations?: Job[] }).jobLocations ??
-        (Array.isArray(locations?.[0]) ? (locations as Job[][])[index] : (locations as Job[] | undefined))
-      if (jobs !== undefined) {
-        jobLocations = jobs.map((job) => (job === null ? null : "line" in job ? job : (job.location ?? null)))
-      }
+      // Keep immutable job data and primitive results out of the continuation copy.
+      // Objects stay branch-local so a verdict can mutate them without leaking state.
+      const values = outcomes.map((outcome) => outcome.value)
+      const immutable = values.every((value) =>
+        value === null || (typeof value !== "object" && typeof value !== "function")
+      )
+      const jobs = Fx.shared(outcomes.map(({ schedule, steps }) => ({ schedule, steps })))
+      return { jobs, values: immutable ? Fx.shared(values) : { value: values } }
+    }
+    const { jobs, values } = collect()
+    const index = fork({
+      kind: "async",
+      prompt: "Async microtask schedule",
+      optionCount: jobs.value.length,
+      describe: () =>
+        jobs.value.map((outcome, i) => ({
+          index: i,
+          label: `[${outcome.schedule.join(",")}]`,
+          actor: null,
+          isTrue: false,
+          isFalse: false,
+        })),
+    })
+    const outcome = jobs.value[index]
+    if (outcome === undefined) throw new Error("Missing async outcome")
+    const value = values.value[index] as T
+    const schedule = outcome.schedule.slice()
+    if (replay && (schedule.length !== replay.schedule.length || schedule.some((pick, i) => pick !== replay.schedule[i]))) {
+      throw new Error("Invalid replay microtask schedule")
     }
 
     session.decisions.push(schedule.length, ...schedule)
@@ -414,7 +420,10 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
         kind: "async",
         schedule: schedule.slice(),
         value: safeEncodeJson(value),
-        ...(jobLocations === undefined ? {} : { jobLocations }),
+        jobIndices: outcome.steps?.map((step) => step.jobIndex) ?? [],
+        jobLocations: outcome.steps?.map(({ line, column }) =>
+          line === undefined || column === undefined ? null : { line, column }
+        ) ?? [],
       },
       line,
     )
@@ -483,7 +492,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
     exploreAsync<T>(
       fn: () => Promise<T>,
       checkFn: (value: T, schedule: Array<number>) => string | null,
-      options?: { maxBranches?: number },
+      options?: ExploreAsyncOptions,
     ) {
       exploreAsyncAt(this.line, fn, checkFn, options, this.site)
     }

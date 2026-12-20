@@ -4,7 +4,7 @@
  * The engine itself is split into focused modules under `src/guest/search/`:
  * - `types.ts`: shared guest types and operation configs
  * - `encoding.ts`: deterministic value encoder and async schedule counting
- * - `effects.ts`: ForkScript algebraic effect definitions (`Search`, `Actor`, `Fx.Schedule`)
+ * - `effects.ts`: ForkScript algebraic effect definitions (`Search`, `Actor`)
  * - `kernel.ts`: the `runModel` actor scheduler and `CheckAPI` implementation
  * - `explore.ts`: Hybrid, BFS and DFS search with replay, prefix rooting, and stat rollups
  * - `inspect.ts`: linear branch-path spine and trace replay

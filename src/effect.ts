@@ -12,7 +12,7 @@ export { RustRunner } from "./services/rust-runner.ts"
 
 export type { RustExecuteOptions } from "./services/rust-runner.ts"
 
-export type { CheckAPI, SpawnOptions } from "./public.ts"
+export type { CheckAPI, ExploreAsyncOptions, SpawnOptions } from "./public.ts"
 
 export {
   ActorFrame,

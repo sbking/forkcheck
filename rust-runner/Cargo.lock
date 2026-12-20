@@ -143,8 +143,6 @@ dependencies = [
 [[package]]
 name = "forkscript"
 version = "0.2.0-alpha.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c194d78fc9de551768f095d1254f29156aba3a1900cff4d4fe9438b1f419fa7"
 dependencies = [
  "fixed_decimal",
  "hashbrown",

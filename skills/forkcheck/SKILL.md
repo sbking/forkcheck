@@ -12,7 +12,7 @@ Use a small executable model to ask which ordering or fault breaks a specific sa
 1. Read the target code and tests. Identify shared state, the operations that must be atomic, where actors can interleave, which calls can fail before or after committing, and the invariant a user depends on. Record assumptions about retries, delivery, ordering, and durability.
 2. Write `[name].forkcheck.ts` with a synchronous default export accepting `check: CheckAPI`. Import types with `import type { CheckAPI } from "forkcheck"`. Import pure helpers from relative TS/JS files when possible. Replace the network, clock, storage, and other I/O with explicit in-memory state. Make relevant faults decisions with `maybe` or `choose`. Bound loops, requests, and actors.
 3. Run `npx forkcheck [name].forkcheck.ts`. Use `npx forkcheck list` and `npx forkcheck show fencing-lock --variant fixed` for examples. Use `--json` for machine-readable traces and metrics.
-4. Confirm that the buggy version fails for the intended reason. Copy the printed `Replay: forkcheck ... --replay ...` command, prefixing it with `npx` if the binary is only available through npm. Preserve the exact model and decision list. For async cases use `counterexamples[0].decisions`, which includes the microtask schedule. `branchPath` alone cannot replay it.
+4. Confirm that the buggy version fails for the intended reason. Copy the printed `Replay: forkcheck ... --replay ...` command, prefixing it with `npx` if the binary is only available through npm. Preserve the exact model, decision list and any `--seed` and `--now-ms` options. Date and Math.random start at fixed defaults of zero. For async cases use `counterexamples[0].decisions`, which includes the microtask schedule. `branchPath` alone cannot replay it.
 5. Fix the implementation and update the model to match the fix. Rerun the full search without `--replay`. Require `PASS` with meaningful completed branches. Never weaken the assertion, hide an ordering with `assume`, or drop a fault to make the check pass. Keep the failing example as a regression test when practical. Report the invariant, failing schedule, assumptions, bounds, and final verdict.
 
 Exit codes are `0` for `PASS`, `1` for a counterexample, `2` for `TRUNCATED` or `VACUOUS`, and `3` for an error. If every branch hits `check.assume(false)` or `check.prune()`, investigate the assumptions. Use `--allow-vacuous` only when zero completions are intentional.
@@ -26,7 +26,7 @@ Choose `--strategy iddfs|dfs|bfs`. The default `iddfs` searches shallow layers f
 - `check.choose(label, options)` forks over a nonempty list. `check.maybe(label)` tries false and true. `check.assume(condition)` discards impossible branches.
 - `check.stateKey(() => [phase, count])` merges equivalent states at choices, steps, actor turns, and completion. Include every value that can affect future behavior, especially hidden locals and loop positions. An incomplete key can hide bugs. Check a known failing case first. Use `check.dedup(key)` or `check.visited(key)` for manual checkpoints. Replay skips pruning by key.
 - `check.watch(() => ({ ... }))` snapshots shared state at steps and failures. `check.step(event)` records an event without yielding. `check.locals({ ... })` records actor-local values.
-- `check.assert(condition, message)` fails the current branch. `check.exploreAsync(asyncWork, verdict, { maxBranches })` explores Promise schedules. The verdict receives the returned value and schedule and returns `null` for success or a failure message.
+- `check.assert(condition, message)` fails the current branch. `check.exploreAsync(asyncWork, verdict, { maxBranches, microtaskOrder })` explores Promise schedules. The verdict receives the returned value and schedule and returns `null` for success or a failure message.
 
 ## Two workers and a lost acknowledgment
 
@@ -55,6 +55,12 @@ export default function model(check: CheckAPI) {
 ```
 
 Model the fix by having the recipient atomically deduplicate a stable ID on every attempt, including retries. Keep the pause and the lost acknowledgment.
+
+## Promise order
+
+The default `microtaskOrder: "fifo"` runs jobs in enqueue order. The schedule is `[]` even when multiple awaits resume. Inspect `jobLocations` for the corresponding source lines. To model network order, choose the first reply with `check.choose` outside the callback. Inside, make one deferred Promise per reply, start the requests, then resolve the promises in that order. Await a completed operation before opening the next gate if the protocol requires it. Run `forkcheck show bank-transfer` for an example.
+
+Use `microtaskOrder: "adversarial"` only to stress arbitrary ready-job orders. Confirm any finding against legal external arrivals. Both VMs accept `--max-live-objects`. The TypeScript VM has an independent pending-Promise limit.
 
 ## A real async read-modify-write race
 

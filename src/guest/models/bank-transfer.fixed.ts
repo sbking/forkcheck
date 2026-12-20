@@ -8,6 +8,7 @@ export default function bankTransfer(check: CheckAPI) {
   const EXPECTED_TOTAL =
     INITIAL_CHECKING + INITIAL_SAVINGS + DEPOSIT_AMOUNT
 
+  const first = check.choose("I/O completes first", ["transfer", "deposit"])
   check.exploreAsync(
     async () => {
       const accounts = {
@@ -21,19 +22,32 @@ export default function bankTransfer(check: CheckAPI) {
         return lock
       }
 
+      let releaseTransfer!: () => void
+      let releaseDeposit!: () => void
+      const transferReady = new Promise<void>(resolve => { releaseTransfer = resolve })
+      const depositReady = new Promise<void>(resolve => { releaseDeposit = resolve })
+
       async function transfer() {
         const before = accounts.checking
-        await Promise.resolve()
+        await transferReady
         accounts.checking = before - TRANSFER_AMOUNT
         accounts.savings += TRANSFER_AMOUNT
       }
 
       async function deposit() {
-        await Promise.resolve()
+        await depositReady
         accounts.checking += DEPOSIT_AMOUNT
       }
 
-      await Promise.all([serialize(transfer), serialize(deposit)])
+      const pending = Promise.all([serialize(transfer), serialize(deposit)])
+      if (first === "deposit") {
+        releaseDeposit()
+        releaseTransfer()
+      } else {
+        releaseTransfer()
+        releaseDeposit()
+      }
+      await pending
       return accounts
     },
     (accounts) => {

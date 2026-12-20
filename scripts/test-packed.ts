@@ -64,6 +64,22 @@ try {
     assert.match(cli(0, ...scenario, "--variant", "fixed", "--vm", "rust"), /PASS/u)
     assert.match(cli(3, ...scenario, "--max-live-objects", "2000"), /maxLiveObjects=2000/u)
   }
+  write(
+    "promises.ts",
+    `export default c => {
+    c.exploreAsync(async () => {
+      const first = await Promise.race([Promise.resolve(1), Promise.resolve(2)])
+      return [first, Date.now(), new Date().getTime(), Math.random()]
+    }, ([first, now, date, draw]) =>
+      first === 1 && now === -123 && date === now && draw === 0.7415648787718233 ? null : "unexpected VM")
+  }`
+  )
+  for (const vm of runner ? ["ts", "rust"] : ["ts"]) {
+    assert.match(cli(0, "promises.ts", "--vm", vm, "--seed", "42", "--now-ms=-123"), /PASS/u)
+    const failed = cli(1, "promises.ts", "--vm", vm, "--seed", "42", "--now-ms=0")
+    assert.match(failed, /--seed 42 --now-ms=0 --replay 0,0/u)
+    assert.match(failed, /promises\.ts:3:/u)
+  }
   const failure = cli(1, ...scenario)
   const decisions = /--replay ([\d,]+)/u.exec(failure)?.[1]
   assert.ok(decisions, failure)
