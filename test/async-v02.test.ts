@@ -106,7 +106,8 @@ for (const vm of vms) {
     for (const order of ["fifo", "adversarial"] as const) {
       it(`${order} keeps inner await lines and UTF-16 columns through replay`, async () => {
         const source = ordered(traceSource, order)
-        const failure = (await checkSource(source, { vm })).counterexamples[0]
+        const result = await checkSource(source, { vm })
+        const failure = result.counterexamples[0]
         assert.isDefined(failure)
         const job = failure.trace.find((e) => e.kind === "async")
         assert.isDefined(job)
@@ -119,9 +120,10 @@ for (const vm of vms) {
         if (order === "fifo") {
           assert.deepEqual(Array.from<number>(failure.decisions), [0, 0])
           assert.deepEqual(job.schedule, [])
+          assert.include(formatResult(result), "(0 decisions)")
         }
         assert.deepEqual((await replay(source, failure.decisions, { vm })).counterexamples, [failure])
-        assert.notInclude(formatResult(await checkSource(source, { vm })), "job undefined")
+        assert.notInclude(formatResult(result), "job undefined")
       })
 
       it(`${order} completes NFR and detects RNF, BA and lost deposits only on buggy code`, async () => {

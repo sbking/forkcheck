@@ -96,7 +96,8 @@ export interface CheckAPI {
 
   /**
    * Explore I/O arrivals with FIFO microtasks by default. The schedule lists picks between
-   * competing arrivals and, in adversarial mode, competing ready jobs.
+   * competing arrivals and, in adversarial mode, competing ready jobs. A rejected
+   * schedule throws its reason on that branch and skips the verdict.
    */
   exploreAsync<T>(
     fn: () => Promise<T>,

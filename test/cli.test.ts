@@ -153,6 +153,8 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
         "--seed",
         "42",
         "--now-ms=-123",
+        "--timeout-ms",
+        "15000",
         "--max-live-objects",
         "200000",
         "--microtask-order",
@@ -160,6 +162,7 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
       ]
       const failure = yield* runCli(args)
       assert.strictEqual(failure.exitCode, 1, failure.stderr)
+      assert.include(failure.stdout, "COUNTEREXAMPLE FOUND (2 decisions)")
       assert.include(failure.stdout, "[adversarial]")
       assert.include(failure.stdout, args.slice(1).join(" ") + " --replay 2,2,1,0")
       const replayed = yield* runCli([...args, "--replay", "2,2,1,0", "--json"])

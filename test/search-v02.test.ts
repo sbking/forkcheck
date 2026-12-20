@@ -72,6 +72,7 @@ for (const vm of vms) {
       const run = await checkSource(ring, { vm, maxDepth: 5 })
       assert.equal(run.status, "PASS")
       assert.equal(run.metrics.completed, 0)
+      assert.include(formatResult(run), "completed: 0 (all paths closed by revisits)")
       assert.equal(run.metrics.statesVisited, 3)
       assert.equal(run.metrics.dedupPruned, 4)
       assert.equal(run.metrics.assumptionsPruned, 0)
@@ -102,6 +103,50 @@ for (const vm of vms) {
       assert.equal(failure.message, "lost update")
       assert.deepEqual((await replay(broken, failure.decisions, { vm })).counterexamples, [failure])
     }, 15000)
+
+    for (const [name, join, action] of [
+      ["step", "c.join()", 'c.step("done")'],
+      ["destructured join", "join()", 'c.step("done")'],
+      ["choice", "c.join()", 'c.choose("next", [0, 1])'],
+      ["async", "c.join()", "c.exploreAsync(async () => 1, () => null)"],
+    ] as const) {
+      it(`preserves the enclosing join across a daemon ${name}`, async () => {
+        const source = model(`
+          let open = false
+          const { join } = c
+          c.stateKey(() => open)
+          c.spawn("worker", () => {
+            while (true) {
+              c.waitUntil(() => open)
+              open = false
+              ${action}
+            }
+          }, { daemon: true })
+          ${join}; open = true; ${join}; open = true; ${join}; c.assert(false, "reached")
+        `)
+        const run = await checkSource(source, { vm })
+        assert.equal(run.status, "COUNTEREXAMPLE")
+        const [failure] = run.counterexamples
+        assert.isDefined(failure)
+        assert.equal(failure.message, "reached")
+        assert.deepEqual((await replay(source, failure.decisions, { vm })).counterexamples, [failure])
+      })
+    }
+
+    it("distinguishes the implicit join from an earlier explicit join", async () => {
+      const source = model(`
+        let open = false
+        c.stateKey(() => open)
+        c.spawn("worker", () => {
+          while (true) { c.waitUntil(() => open); open = false; c.step("done") }
+        }, { daemon: true })
+        c.join(); open = true; c.join(); open = true
+      `)
+      const run = await checkSource(source, { vm })
+      assert.equal(run.status, "PASS")
+      assert.equal(run.metrics.completed, 1)
+      assert.equal(run.metrics.dedupPruned, 0)
+    })
 
     it("merges equivalent keys, preserves types and skips memoization during replay", async () => {
       const source = model(`

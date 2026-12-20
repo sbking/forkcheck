@@ -1,7 +1,7 @@
 import type { FxGlobal } from "forkscript/effect"
 
 import { defineSearchEffect } from "./effects.ts"
-import { runModel } from "./kernel.ts"
+import { pathIndex, runModel } from "./kernel.ts"
 import type { InspectConfig, Session } from "./types.ts"
 
 declare const Fx: FxGlobal
@@ -24,6 +24,7 @@ export function inspectPath(config: InspectConfig, loadModel: () => unknown) {
   ).run(() => {
     const spine: Array<unknown> = []
     const finish = (session: Session, kind: string, message: string) => {
+      if (kind !== "truncated") pathIndex(config.branchPath, session.branchPath.length)
       const snapshot = session.snapshot()
       result.value = JSON.stringify({
         actors: session.actors,
@@ -54,11 +55,7 @@ export function inspectPath(config: InspectConfig, loadModel: () => unknown) {
           )
           Search.prune()
         }
-        const requested = depth < config.branchPath.length ? (config.branchPath[depth] ?? 0) : 0
-        if (requested >= request.optionCount) {
-          throw new Error(`Unavailable ${request.kind} index ${requested} at depth ${depth}. Found ${request.optionCount} options.`)
-        }
-        const chosen = requested
+        const chosen = pathIndex(config.branchPath, depth, request)
         const snapshotBefore = session.snapshot()
         spine.push({
           depth,

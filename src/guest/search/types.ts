@@ -49,7 +49,7 @@ export type TraceEvent =
   | Step
   | ({ kind: "choice"; label: string; index: number; value: string; optionsCount: number } & Located)
   | ({ kind: "schedule"; actor: string; actorId: number; index: number; readyActors: Array<string> } & Located)
-  | ({ kind: "async"; microtaskOrder: "fifo" | "adversarial"; taskLabels?: Array<string | null>; schedule: Array<number>; value: string; jobIndices: number[]; jobLocations: Array<AsyncLocation | null> } & Located)
+  | ({ kind: "async"; rejected?: true; microtaskOrder: "fifo" | "adversarial"; taskLabels?: Array<string | null>; schedule: Array<number>; value: string; jobIndices: number[]; jobLocations: Array<AsyncLocation | null> } & Located)
   | ({ kind: "assert"; message: string; snapshot?: Snapshot } & Located)
 
 export interface ForkOption {

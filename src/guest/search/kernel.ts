@@ -12,6 +12,7 @@ import {
 } from "./encoding.ts"
 import type {
   ActorFrame,
+  ForkKind,
   ForkRequest,
   GuestAPI,
   GuestFiber,
@@ -23,6 +24,21 @@ import type {
 } from "./types.ts"
 
 declare const Fx: FxGlobal
+
+/** A missing suffix selects the first option. A supplied index must name an actual child. */
+export function pathIndex(
+  path: number[],
+  depth: number,
+  fork?: { kind: ForkKind; optionCount: number },
+): number {
+  if (depth >= path.length) return 0
+  const index = path[depth]
+  if (!fork) throw new Error(`Surplus branch index ${index} after terminal depth ${depth}.`)
+  if (index === undefined || !Number.isSafeInteger(index) || index < 0 || index >= fork.optionCount) {
+    throw new Error(`Unavailable ${fork.kind} index ${index} at depth ${depth}. Found ${fork.optionCount} options.`)
+  }
+  return index
+}
 
 /**
  * Runs one model under `hooks`: builds the `CheckAPI`, runs the model's top level and its actors to completion, and
@@ -36,7 +52,9 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   const frames: Array<ActorFrame> = []
   let currentActor = "main"
   let currentFrame: ActorFrame | null = null
-  let inFiber = false
+  // While an actor runs, main is suspended at this join (including the implicit -1).
+  // Zero means its return position is unknown, so actor-local reductions are unsafe.
+  let activeJoin: number | null = null
   let insideAsync = false
   const requireOuter = () => {
     if (insideAsync) throw new Error("Only check.io is available inside exploreAsync. Make choices outside and return failures from the verdict.")
@@ -71,7 +89,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   // order, independent of which actor happened to yield last. The projection supplies
   // the rest of the state, including any relevant locals the model hasn't exposed.
   const visitState = (kind: string, site: number, label = "") => {
-    if (site === 0 || stateReader === null || !hooks.visit) return
+    if (site === 0 || activeJoin === 0 || stateReader === null || !hooks.visit) return
     if (frames.some(frame => frame.status !== "done" && frame.site === 0)) return
     const actors =
       frames.length === 0
@@ -80,7 +98,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
             frame.status === "done" ? [frame.actor, "done", frame.daemon] : [frame.actor, frame.status, frame.site, frame.locals, frame.daemon],
           )
     const data = encodeValue(stateReader(), new Set(), true)
-    hooks.visit(JSON.stringify([kind, site, label, actors, Fx.randomState(), data]), session)
+    hooks.visit(JSON.stringify([kind, site, activeJoin, label, actors, Fx.randomState(), data]), session)
   }
 
   const noteActor = (actor: string) => {
@@ -107,7 +125,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
    */
   const enter = (line: number) => {
     requireOuter()
-    if (line > 0 && inFiber && currentFrame !== null) currentFrame.line = line
+    if (line > 0 && currentFrame !== null) currentFrame.line = line
   }
 
   /** Stamps an event with where it happened: `line` when known, and every actor's frame when any were spawned. */
@@ -206,15 +224,18 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
       if (fiber === undefined) return
       const previousActor = currentActor
       const previousFrame = currentFrame
-      const previousInFiber = inFiber
+      const previousJoin = activeJoin
       currentActor = fiber.actor
       currentFrame = fiber.frame
-      inFiber = true
+      activeJoin = site
       fiber.frame.status = "running"
-      fiber.resume()
-      currentActor = previousActor
-      currentFrame = previousFrame
-      inFiber = previousInFiber
+      try {
+        fiber.resume()
+      } finally {
+        currentActor = previousActor
+        currentFrame = previousFrame
+        activeJoin = previousJoin
+      }
     }
   }
 
@@ -229,7 +250,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
     const frame: ActorFrame = {
       actorId: frames.length,
       actor,
-      line: line > 0 ? line : inFiber && currentFrame !== null ? currentFrame.line : 0,
+      line: line > 0 ? line : currentFrame !== null ? currentFrame.line : 0,
       site: site === 0 ? 0 : -site - 1,
       daemon,
       status: "yielded",
@@ -272,12 +293,12 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
 
   const joinAt = (line: number, site = line) => {
     requireOuter()
-    if (inFiber) throw new Error("join() must be called from the top-level model, not inside spawn()")
+    if (currentFrame !== null) throw new Error("join() must be called from the top-level model, not inside spawn()")
     drainFibers(line, site)
   }
 
   const yieldAt = (line: number, event?: string, detail?: unknown, site = line) => {
-    if (!inFiber || currentFrame === null) throw new Error("yield() can only be called inside a spawned actor")
+    if (currentFrame === null) throw new Error("yield() can only be called inside a spawned actor")
     enter(line)
     const encoded = detail === undefined ? undefined : safeEncodeJson(detail)
     if (encoded !== undefined && isPlainObject(detail)) currentFrame.locals = encoded
@@ -288,7 +309,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   }
 
   const waitUntilAt = (line: number, condition: () => boolean, site = line) => {
-    if (!inFiber || currentFrame === null) throw new Error("waitUntil() can only be called inside a spawned actor")
+    if (currentFrame === null) throw new Error("waitUntil() can only be called inside a spawned actor")
     enter(line)
     while (!condition()) {
       currentFrame.site = site
@@ -298,7 +319,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   }
 
   const localsAt = (line: number, vars: Record<string, unknown>) => {
-    if (!inFiber || currentFrame === null) throw new Error("locals() can only be called inside a spawned actor")
+    if (currentFrame === null) throw new Error("locals() can only be called inside a spawned actor")
     if (!isPlainObject(vars)) throw new Error("locals(...) expects a plain object of variables")
     enter(line)
     currentFrame.locals = safeEncodeJson(vars)
@@ -402,7 +423,9 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
       const immutable = values.every((value) =>
         value === null || (typeof value !== "object" && typeof value !== "function")
       )
-      const jobs = Fx.shared(outcomes.map(({ schedule, steps, randomState }) => ({ schedule, steps, randomState })))
+      const jobs = Fx.shared(outcomes.map(({ schedule, steps, randomState, rejected }) => ({
+        schedule, steps, randomState, rejected,
+      })))
       return { jobs, values: immutable ? Fx.shared(values) : { value: values } }
     }
     const runRegion = () => {
@@ -440,6 +463,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
       {
         kind: "async",
         microtaskOrder: order,
+        ...(outcome.rejected ? { rejected: true as const } : {}),
         ...(outcome.steps?.some(step => step.task !== undefined) ? {
           taskLabels: outcome.steps.map(step => step.task ?? null)
         } : {}),
@@ -453,6 +477,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
       line,
     )
 
+    if (outcome.rejected) throw value
     const failure = checkFn(value, schedule.slice())
     if (failure !== null && typeof failure !== "string") throw new Error("exploreAsync verdict must return a string or null.")
     if (failure !== null) fail(failure, line)

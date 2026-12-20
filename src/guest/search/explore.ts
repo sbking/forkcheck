@@ -1,7 +1,7 @@
 import type { Continuation, FxGlobal } from "forkscript/effect"
 
 import { defineSearchEffect } from "./effects.ts"
-import { runModel } from "./kernel.ts"
+import { pathIndex, runModel } from "./kernel.ts"
 import type { ExploreConfig, ForkKind, QueuedBranch, Session, TraceEvent } from "./types.ts"
 
 declare const Fx: FxGlobal
@@ -183,7 +183,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
           return
         }
         if (depth < prefix.length) {
-          resumeFork(k, optionCount, Math.max(0, Math.min(optionCount - 1, prefix[depth] ?? 0)))
+          resumeFork(k, optionCount, pathIndex(prefix, depth, request))
           return
         }
         const item: QueuedBranch = { continuation: k, optionCount, kind, statId }
@@ -311,6 +311,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
         )
       },
       fail: (message, session) => {
+        pathIndex(prefix, session.branchPath.length)
         if (replay !== null && session.decisions.length !== replay.length) {
           throw new Error(
             `Assertion failed at decision ${session.decisions.length}, expected replay length ${replay.length}`,
@@ -348,6 +349,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
         }
       },
       prune: (session) => {
+        pathIndex(prefix, session.branchPath.length)
         metrics.value.assumptionsPruned++
         countOutcome(recordedId, STAT_PRUNED, null)
         addTreeNode({
@@ -360,6 +362,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
         })
       },
       pass: (session) => {
+        pathIndex(prefix, session.branchPath.length)
         if (replay !== null && session.decisions.length !== replay.length) {
           throw new Error(`Unused replay decisions: consumed ${session.decisions.length} of ${replay.length}`)
         }

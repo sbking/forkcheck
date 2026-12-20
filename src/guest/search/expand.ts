@@ -1,7 +1,7 @@
 import type { Continuation, FxGlobal } from "forkscript/effect"
 
 import { defineSearchEffect } from "./effects.ts"
-import { runModel } from "./kernel.ts"
+import { pathIndex, runModel } from "./kernel.ts"
 import type { ExpandConfig, Session } from "./types.ts"
 
 declare const Fx: FxGlobal
@@ -45,7 +45,8 @@ export function expandPrefix(config: ExpandConfig, loadModel: () => unknown) {
   }
 
   const leaf = (session: Session, patch: Record<string, unknown>) => {
-    if (session.branchPath.length >= prefix.length) upsert(session.branchPath, { ...patch, expanded: true })
+    pathIndex(prefix, session.branchPath.length)
+    upsert(session.branchPath, { ...patch, expanded: true })
   }
 
   Fx.use(
@@ -54,7 +55,7 @@ export function expandPrefix(config: ExpandConfig, loadModel: () => unknown) {
       branch(request, k): void {
         const { optionCount, depth } = request
         if (depth < prefix.length) {
-          k.resume(Math.max(0, Math.min(optionCount - 1, prefix[depth] ?? 0)))
+          k.resume(pathIndex(prefix, depth, request))
           return
         }
         queue.value.push({ continuation: k, optionCount })

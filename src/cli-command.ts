@@ -176,6 +176,7 @@ const report = Effect.fnUntraced(function* report(flags: SearchFlags, targets: r
       const vm = ` --vm ${result.vm}`
       const order = Option.getOrUndefined(flags.microtaskOrder) ?? result.microtaskOrder
       const microtasks = order && order !== "mixed" ? ` --microtask-order ${order}` : ""
+      const timeout = Option.isSome(flags.timeoutMs) ? ` --timeout-ms ${flags.timeoutMs.value}` : ""
       const objects = Option.isSome(flags.maxLiveObjects) ? ` --max-live-objects ${flags.maxLiveObjects.value}` : ""
 
       const seed = Option.isSome(flags.seed) ? ` --seed ${flags.seed.value}` : ""
@@ -183,7 +184,7 @@ const report = Effect.fnUntraced(function* report(flags: SearchFlags, targets: r
       const formatted = formatResult(
         result,
         (decisions) =>
-          `forkcheck ${target.command}${vm}${seed}${clock}${objects}${microtasks} --replay ${quoteShellArg(decisions)}`
+          `forkcheck ${target.command}${vm}${seed}${clock}${timeout}${objects}${microtasks} --replay ${quoteShellArg(decisions)}`
       )
 
       yield* Console.log(heading + formatted)

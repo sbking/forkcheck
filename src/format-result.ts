@@ -6,10 +6,14 @@ import type { Counterexample, SnapshotDiff, TraceEvent } from "./domain/trace.ts
 const banner = (result: CheckResult): string =>
   Match.value(result.status).pipe(
     Match.when("PASS", () => "PASS (all modeled branches explored)"),
-    Match.when(
-      "COUNTEREXAMPLE",
-      () => `COUNTEREXAMPLE FOUND (${result.counterexamples[0]?.decisions.length ?? 0} decisions)`
-    ),
+    Match.when("COUNTEREXAMPLE", () => {
+      const trace = result.counterexamples[0]?.trace ?? []
+      const count = trace.reduce((total, event) => {
+        if (event.kind === "async") return total + event.schedule.length
+        return event.kind === "choice" || event.kind === "schedule" ? total + 1 : total
+      }, 0)
+      return `COUNTEREXAMPLE FOUND (${count} ${count === 1 ? "decision" : "decisions"})`
+    }),
     Match.when(
       "VACUOUS",
       () => "VACUOUS (all branches pruned, no completions). Check assumptions or use --allow-vacuous."
@@ -74,7 +78,8 @@ const traceEventLines = (event: TraceEvent, stepNumber: number): string[] => {
           return [`       ${label}at ${location.file ?? "model.ts"}:${location.line}:${location.column + 1}`]
         }) ?? []
       const mode = event.microtaskOrder === "adversarial" ? " [adversarial]" : ""
-      return [`     ↳ async${mode} schedule [${event.schedule.join(",")}] → ${event.value}${line}`, ...jobs]
+      const outcome = event.rejected ? `rejected ${event.value}` : event.value
+      return [`     ↳ async${mode} schedule [${event.schedule.join(",")}] → ${outcome}${line}`, ...jobs]
     }
 
     case "assert": {
@@ -115,7 +120,9 @@ export const formatResult = (result: CheckResult, replayCommand?: (decisions: st
       ...(result.microtaskOrder ? [`microtasks: ${result.microtaskOrder}`] : []),
       ...(metrics.assumptionsPruned ? [`assumptions pruned: ${metrics.assumptionsPruned}`] : []),
       `branches: ${metrics.branches}`,
-      `completed: ${metrics.completed}`,
+      result.status === "PASS" && metrics.completed === 0 && metrics.dedupPruned > 0
+        ? "completed: 0 (all paths closed by revisits)"
+        : `completed: ${metrics.completed}`,
       `schedule forks: ${metrics.scheduleForks}`,
       `fault/choice forks: ${metrics.choiceForks}`,
       ...(metrics.statesVisited > 0
