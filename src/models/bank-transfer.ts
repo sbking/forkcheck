@@ -11,7 +11,7 @@ export const bankTransfer = defineScenario({
     source: bankTransferBuggySource,
   },
   fixed: {
-    summary: "Operations serialize through a promise chain.",
+    summary: "Read the current balance after approval, just before writing.",
     source: bankTransferFixedSource,
   },
 })

@@ -24,23 +24,6 @@ import type {
 
 declare const Fx: FxGlobal
 
-// ForkScript seeds one PRNG per run. Share the sequence of draws but capture the
-// read position in the search world, so siblings and isolated replays agree.
-export function modelMath(): Math {
-  const draws = Fx.shared<number[]>([])
-  let cursor = 0
-  const math = Object.create(Object.getPrototypeOf(Math), Object.getOwnPropertyDescriptors(Math)) as Math
-  Object.defineProperty(math, "random", {
-    configurable: true,
-    writable: true,
-    value: () => {
-      if (cursor === draws.value.length) draws.value.push(Math.random())
-      return draws.value[cursor++]
-    },
-  })
-  return math
-}
-
 /**
  * Runs one model under `hooks`: builds the `CheckAPI`, runs the model's top level and its actors to completion, and
  * reports each fork and outcome. Call it inside `Fx.use(Fx.handler(Search, ...)).run(...)` with a `prune`
@@ -54,6 +37,10 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   let currentActor = "main"
   let currentFrame: ActorFrame | null = null
   let inFiber = false
+  let insideAsync = false
+  const requireOuter = () => {
+    if (insideAsync) throw new Error("Only check.io is available inside exploreAsync. Make choices outside and return failures from the verdict.")
+  }
   let stateReader: (() => unknown) | null = null
   let watcher: (() => unknown) | null = null
 
@@ -69,27 +56,31 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   const abort = (): never => Search.prune()
 
   const dedup = (key: unknown) => {
+    requireOuter()
     if (hooks.visit) hooks.visit(JSON.stringify(["manual", encodeValue(key, new Set(), true)]), session)
   }
 
-  const stateKey = (key: unknown) => {
-    if (typeof key === "function") stateReader = key as () => unknown
-    else dedup(key)
+  const stateKey = (read: () => unknown) => {
+    requireOuter()
+    if (typeof read !== "function") throw new Error("check.stateKey expects a function. Use check.dedup(key) for a checkpoint.")
+    if (stateReader !== null) throw new Error("check.stateKey can only be registered once per branch.")
+    stateReader = read
   }
 
   // At a scheduler boundary the suspended frames are the program counters. Use spawn
   // order, independent of which actor happened to yield last. The projection supplies
   // the rest of the state, including any relevant locals the model hasn't exposed.
   const visitState = (kind: string, site: number, label = "") => {
-    if (stateReader === null || !hooks.visit) return
+    if (site === 0 || stateReader === null || !hooks.visit) return
+    if (frames.some(frame => frame.status !== "done" && frame.site === 0)) return
     const actors =
       frames.length === 0
         ? null
         : frames.map((frame) =>
-            frame.status === "done" ? [frame.actor, "done"] : [frame.actor, frame.status, frame.site, frame.locals],
+            frame.status === "done" ? [frame.actor, "done", frame.daemon] : [frame.actor, frame.status, frame.site, frame.locals, frame.daemon],
           )
     const data = encodeValue(stateReader(), new Set(), true)
-    hooks.visit(JSON.stringify([kind, site, label, actors, data]), session)
+    hooks.visit(JSON.stringify([kind, site, label, actors, Fx.randomState(), data]), session)
   }
 
   const noteActor = (actor: string) => {
@@ -99,7 +90,11 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   }
 
   const fork = (request: ForkRequest): number => {
+    // This local is captured in the continuation. Resume every sibling at its own
+    // branch point, including when another branch ran first on a different layer.
+    const cursor = Fx.randomState()
     const chosen = hooks.fork(request, session)
+    Fx.restoreRandomState(cursor)
     session.decisions.push(chosen)
     session.branchPath.push(chosen)
     if (hooks.depthChanged) hooks.depthChanged(session)
@@ -111,6 +106,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
    * frame moves to an instrumented call's line, and stays where it was for an uninstrumented one.
    */
   const enter = (line: number) => {
+    requireOuter()
     if (line > 0 && inFiber && currentFrame !== null) currentFrame.line = line
   }
 
@@ -234,7 +230,8 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
       actorId: frames.length,
       actor,
       line: line > 0 ? line : inFiber && currentFrame !== null ? currentFrame.line : 0,
-      site: -site - 1,
+      site: site === 0 ? 0 : -site - 1,
+      daemon,
       status: "yielded",
       locals: null,
     }
@@ -274,6 +271,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   }
 
   const joinAt = (line: number, site = line) => {
+    requireOuter()
     if (inFiber) throw new Error("join() must be called from the top-level model, not inside spawn()")
     drainFibers(line, site)
   }
@@ -343,6 +341,22 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
     return chosen
   }
 
+  const io = <T>(label: string, resolve: () => T): Promise<Awaited<T>> => {
+    if (!insideAsync) throw new Error("check.io can only be called inside exploreAsync.")
+    if (typeof label !== "string" || !label || typeof resolve !== "function") {
+      throw new Error("check.io expects a nonempty label and a callback.")
+    }
+    return new Promise<Awaited<T>>((fulfill, reject) => {
+      Fx.enqueueTask(label, () => {
+        try {
+          fulfill(resolve() as Awaited<T>)
+        } catch (error) {
+          reject(error)
+        }
+      })
+    })
+  }
+
   const exploreAsyncAt = <T>(
     line: number,
     fn: () => Promise<T>,
@@ -356,28 +370,29 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
 
     if (stateReader !== null) visitState("async", site)
     const replay = hooks.replayAsync?.(session)
-    // A nonempty pre-v0.2 recording implies adversarial ordering even if the original
-    // model specified no mode. Explicit FIFO always rejects such a recording.
-    const order = options?.microtaskOrder ?? (replay?.schedule.length ? "adversarial" : "fifo")
+    const order = options?.microtaskOrder ?? hooks.microtaskOrder ??
+      (replay?.schedule.length && !replay.fifoTasks ? "adversarial" : "fifo")
+    const fifoTasks = order === "fifo" && (replay?.schedule.length ?? 0) > 0
     if (replay && (replay.index >= (options?.maxBranches ?? Number.MAX_SAFE_INTEGER) ||
-        (order === "fifo" && (replay.index !== 0 || replay.schedule.length !== 0)))) {
-      throw new Error("Invalid async replay schedule")
+        fifoTasks !== replay.fifoTasks)) throw new Error("Invalid async replay schedule")
+    // The ordinal labels the branch. The picks alone drive the scheduler. In DFS
+    // the first leaf takes only zeroes and each skipped sibling has at least one leaf.
+    if (replay && ((replay.index === 0) !== replay.schedule.every(pick => pick === 0) ||
+      replay.index < replay.schedule.reduce((sum, pick) => sum + pick, 0))) {
+      throw new Error("Invalid replay microtask schedule")
     }
-
-    // Only the traced report exposes registration sites, including uncontested jobs.
-    // On replay, stop at the recorded ordinal and require the complete numeric schedule
-    // to match. A cut after that outcome is intentional, not a truncated search.
     const collect = () => {
       const report = Fx.explorePromisesReport(fn, {
-        maxBranches: replay ? replay.index + 1 : maxBranches,
-        order,
-        trace: true,
+        maxBranches, order, trace: hooks.observe,
+        ...(replay ? { replay: replay.schedule } : {}),
       })
       const outcomes = report.outcomes
       if (outcomes.length === 0) throw new Error("Promise explorer returned no outcomes")
       if (!replay && report.truncated && hooks.asyncTruncated)
         hooks.asyncTruncated(maxBranches, options?.maxBranches !== undefined)
-      if (hooks.asyncCounted) {
+      hooks.asyncCoverage?.(order, report.fifoContended === true && !report.truncated &&
+        outcomes.length === 1 && outcomes[0]?.schedule.length === 0)
+      if (!replay && hooks.asyncCounted) {
         const counts = scheduleTreeCounts(outcomes.map((outcome) => outcome.schedule))
         hooks.asyncCounted(counts[0], counts[1], counts[2])
       }
@@ -387,13 +402,18 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
       const immutable = values.every((value) =>
         value === null || (typeof value !== "object" && typeof value !== "function")
       )
-      const jobs = Fx.shared(outcomes.map(({ schedule, steps }) => ({ schedule, steps })))
+      const jobs = Fx.shared(outcomes.map(({ schedule, steps, randomState }) => ({ schedule, steps, randomState })))
       return { jobs, values: immutable ? Fx.shared(values) : { value: values } }
     }
-    const { jobs, values } = collect()
+    const runRegion = () => {
+      insideAsync = true
+      try { return collect() }
+      finally { insideAsync = false }
+    }
+    const { jobs, values } = runRegion()
     const index = fork({
       kind: "async",
-      prompt: "Async microtask schedule",
+      prompt: "Async schedule",
       optionCount: jobs.value.length,
       describe: () =>
         jobs.value.map((outcome, i) => ({
@@ -404,20 +424,25 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
           isFalse: false,
         })),
     })
-    const outcome = jobs.value[index]
+    const leaf = replay ? 0 : index
+    const outcome = jobs.value[leaf]
     if (outcome === undefined) throw new Error("Missing async outcome")
-    const value = values.value[index] as T
+    Fx.restoreRandomState(outcome.randomState)
+    const value = values.value[leaf] as T
     const schedule = outcome.schedule.slice()
-    if (replay && (schedule.length !== replay.schedule.length || schedule.some((pick, i) => pick !== replay.schedule[i]))) {
-      throw new Error("Invalid replay microtask schedule")
-    }
-
-    session.decisions.push(schedule.length, ...schedule)
+    // Legacy nonempty schedules are adversarial. A DFS leaf's ordinal is
+    // at least its first pick, so ordinal + 1 is an unambiguous FIFO marker.
+    if (order === "fifo" && schedule.length) session.decisions.push(schedule.length + 1, index + 1, ...schedule)
+    else session.decisions.push(schedule.length, ...schedule)
     if (hooks.depthChanged) hooks.depthChanged(session)
     if (hooks.forked) hooks.forked("async", `schedule [${schedule.join(",")}]`, `[${schedule.join(",")}]`, session)
-    record(
+    if (hooks.observe) record(
       {
         kind: "async",
+        microtaskOrder: order,
+        ...(outcome.steps?.some(step => step.task !== undefined) ? {
+          taskLabels: outcome.steps.map(step => step.task ?? null)
+        } : {}),
         schedule: schedule.slice(),
         value: safeEncodeJson(value),
         jobIndices: outcome.steps?.map((step) => step.jobIndex) ?? [],
@@ -429,6 +454,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
     )
 
     const failure = checkFn(value, schedule.slice())
+    if (failure !== null && typeof failure !== "string") throw new Error("exploreAsync verdict must return a string or null.")
     if (failure !== null) fail(failure, line)
   }
 
@@ -445,6 +471,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   }
 
   const watch = (readState: () => unknown) => {
+    requireOuter()
     if (typeof readState !== "function") {
       throw new Error("watch(...) expects a function returning the state to snapshot")
     }
@@ -489,6 +516,9 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
     maybe(label: string): boolean {
       return chooseAt(this.line, label, [false, true], this.site)
     }
+    io<T>(label: string, resolve: () => T) {
+      return io(label, resolve)
+    }
     exploreAsync<T>(
       fn: () => Promise<T>,
       checkFn: (value: T, schedule: Array<number>) => string | null,
@@ -502,16 +532,14 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
     assume(condition: boolean) {
       assumeAt(this.line, condition)
     }
-    stateKey(key: unknown) {
-      stateKey(key)
+    stateKey(read: () => unknown) {
+      stateKey(read)
     }
     dedup(key: unknown) {
       dedup(key)
     }
-    visited(key: unknown) {
-      dedup(key)
-    }
     prune(): never {
+      requireOuter()
       hooks.prune(session)
       return abort()
     }
@@ -535,8 +563,9 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
     assume: (condition) => assumeAt(0, condition),
     stateKey,
     dedup,
-    visited: dedup,
+    io,
     prune: () => {
+      requireOuter()
       hooks.prune(session)
       return abort()
     },
@@ -550,7 +579,8 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, hooks: 
   if (isThenable(modelFn(api))) {
     throw new Error("Top-level model must be synchronous; use spawn() + yield() or exploreAsync()")
   }
-  drainFibers(0)
-  if (stateReader !== null) visitState("complete", 0)
+  // Implicit join and completion are unique synthetic program counters.
+  drainFibers(0, -1)
+  if (stateReader !== null) visitState("complete", -2)
   hooks.pass(session)
 }

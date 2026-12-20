@@ -33,7 +33,7 @@ export const BranchPath = Schema.Array(DecisionIndex)
 export type BranchPath = typeof BranchPath.Type
 
 // oxlint-disable-next-line eslint/no-redeclare -- an Effect schema and the type it decodes to share one public name
-export const Strategy = Schema.Literals(["iddfs", "bfs", "dfs"])
+export const Strategy = Schema.Literals(["hybrid", "bfs", "dfs"])
 
 export type Strategy = typeof Strategy.Type
 
@@ -48,6 +48,7 @@ export const Variant = Schema.Literals(["buggy", "fixed"])
 export type Variant = typeof Variant.Type
 
 const runtimeOptions = {
+  microtaskOrder: Schema.optionalKey(Schema.Literals(["fifo", "adversarial"])),
   maxLiveObjects: Schema.optionalKey(PositiveInt.check(Schema.isLessThanOrEqualTo(4_294_901_759))),
   seed: Schema.optionalKey(Schema.Natural.check(Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER))),
   nowMs: Schema.optionalKey(
@@ -58,7 +59,7 @@ const runtimeOptions = {
 // oxlint-disable-next-line eslint/no-redeclare -- an Effect schema and the type it decodes to share one public name
 export const CheckOptions = Schema.Struct({
   vm: VmKind.pipe(Schema.withDecodingDefaultKey(Effect.succeed("auto" as const))),
-  strategy: Strategy.pipe(Schema.withDecodingDefaultKey(Effect.succeed("iddfs" as const))),
+  strategy: Strategy.pipe(Schema.withDecodingDefaultKey(Effect.succeed("hybrid" as const))),
   maxBranches: BranchBudget.pipe(Schema.withDecodingDefaultKey(Effect.succeed(4096))),
   maxDepth: DepthLimit.pipe(Schema.withDecodingDefaultKey(Effect.succeed(48))),
   maxCounterexamples: PositiveInt.pipe(Schema.withDecodingDefaultKey(Effect.succeed(10))),

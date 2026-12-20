@@ -19,6 +19,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
   const replay = config.replayDecisions
   const prefix = config.prefix
 
+  const coverage = Fx.shared({ fifo: false, adversarial: false, deterministic: 0 })
   const metrics = Fx.shared({
     branches: 1,
     completed: 0,
@@ -129,9 +130,9 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
     if (capped.value) addReason("maxCounterexamples", config.maxCounterexamples, "--max-counterexamples")
   }
 
-  const resumeFork = (k: Continuation<number, void>, kind: ForkKind, optionCount: number, index: number) => {
+  const resumeFork = (k: Continuation<number, void>, optionCount: number, index: number) => {
     metrics.value.continuationsResumed++
-    if (optionCount > 1 && !(replay !== null && kind === "async")) metrics.value.worldsForked++
+    if (optionCount > 1) metrics.value.worldsForked++
     k.resume(index)
   }
 
@@ -149,7 +150,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
         }
         countFork(item.kind)
       }
-      resumeFork(item.continuation, item.kind, item.optionCount, i)
+      resumeFork(item.continuation, item.optionCount, i)
     }
   }
 
@@ -164,7 +165,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
           if (next === undefined || next < 0 || next >= optionCount) {
             throw new Error(`Invalid replay decision at index ${replayCursor}: got ${next} for ${optionCount} options`)
           }
-          resumeFork(k, kind, optionCount, next)
+          resumeFork(k, optionCount, next)
           return
         }
         if (depth >= config.maxDepth) {
@@ -182,7 +183,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
           return
         }
         if (depth < prefix.length) {
-          resumeFork(k, kind, optionCount, Math.max(0, Math.min(optionCount - 1, prefix[depth] ?? 0)))
+          resumeFork(k, optionCount, Math.max(0, Math.min(optionCount - 1, prefix[depth] ?? 0)))
           return
         }
         const item: QueuedBranch = { continuation: k, optionCount, kind, statId }
@@ -190,7 +191,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
         // unbounded number of suspended worlds while waiting for the next layer.
         if (
           config.strategy === "bfs" ||
-          (config.strategy === "iddfs" && depth <= SHALLOW_DEPTH && queue.value.length < MAX_LAYER_WIDTH)
+          (config.strategy === "hybrid" && depth <= SHALLOW_DEPTH && queue.value.length < MAX_LAYER_WIDTH)
         ) {
           queue.value.push(item)
         } else expand(item)
@@ -207,7 +208,12 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
 
     runModel(Search, loadModel, {
       observe: true,
+      asyncCoverage: (order, deterministic) => {
+        coverage.value[order] = true
+        if (deterministic) coverage.value.deterministic++
+      },
       maxBranches: config.maxBranches,
+      microtaskOrder: config.microtaskOrder,
       ...(replay === null
         ? {
             visit: (key: string, session: Session) => {
@@ -247,7 +253,11 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
         metrics.value.worldsForked += worlds
       },
       fork: (request, session) => {
-        const chosen = Search.branch({
+        // Direct replay has already dispatched exactly one async leaf. Its recorded
+        // ordinal identifies the prefix but is not an index into that single result.
+        const chosen = replay !== null && request.kind === "async"
+          ? replay[session.decisions.length] as number
+          : Search.branch({
           kind: request.kind,
           optionCount: request.optionCount,
           replayCursor: session.decisions.length,
@@ -284,18 +294,22 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
               const offset = session.decisions.length
               const index = replay[offset]
               const length = replay[offset + 1]
-              if (index === undefined || length === undefined || length > replay.length - offset - 2) {
+              const start = offset + 2
+              if (index === undefined || length === undefined || length > replay.length - start) {
                 throw new Error("Invalid async replay schedule")
               }
-              return { index, schedule: replay.slice(offset + 2, offset + 2 + length) }
+              const fifoTasks = length > 1 && replay[start] === index + 1
+              return { index, fifoTasks, schedule: replay.slice(start + (fifoTasks ? 1 : 0), start + length) }
             },
           }),
-      asyncTruncated: (limit, overridden) =>
+      asyncTruncated: (limit, overridden) => {
+        countOutcome(recordedId, STAT_TRUNC, null)
         addReason(
           "maxAsyncBranches",
           limit,
           overridden ? "exploreAsync(fn, verdict, { maxBranches })" : "--max-branches",
-        ),
+        )
+      },
       fail: (message, session) => {
         if (replay !== null && session.decisions.length !== replay.length) {
           throw new Error(
@@ -400,6 +414,10 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
   }
 
   return {
+    ...(coverage.value.fifo || coverage.value.adversarial ? {
+      microtaskOrder: coverage.value.fifo && coverage.value.adversarial ? "mixed" : coverage.value.fifo ? "fifo" : "adversarial",
+      deterministicFifoRegions: coverage.value.deterministic,
+    } : {}),
     reasons: reasons.value,
     bounds: bounds.value,
     actors: actors.value,

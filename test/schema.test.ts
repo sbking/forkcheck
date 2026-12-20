@@ -55,7 +55,7 @@ describe("domain schemas", () => {
 
       const defaults: CheckOptions = {
         vm: "auto",
-        strategy: "iddfs",
+        strategy: "hybrid",
         allowVacuous: false,
         maxBranches: BranchBudget.make(10),
         maxDepth: DepthLimit.make(48),
@@ -354,6 +354,7 @@ describe("domain schemas", () => {
   it("CheckResult round-trips through JSON", () => {
     const result = Schema.decodeSync(CheckResult)({
       status: "PASS",
+      vm: "ts",
       truncated: false,
       reasons: [],
       actors: ["a"],

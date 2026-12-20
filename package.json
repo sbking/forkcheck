@@ -20,6 +20,7 @@
     "bin",
     "skills",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "type": "module",
@@ -50,7 +51,7 @@
     "fmt:check": "oxfmt --check .",
     "lint": "oxlint --deny-warnings src scripts test",
     "test": "pnpm run build && vitest run",
-    "test:rust": "pnpm run build && pnpm run build:rust && FORKCHECK_REQUIRE_RUST=1 vitest run test/rust-parity.test.ts test/rust-runner.test.ts test/search-v02.test.ts test/async-v02.test.ts test/cli.test.ts",
+    "test:rust": "pnpm run build && pnpm run build:rust && FORKCHECK_REQUIRE_RUST=1 vitest run test/rust-parity.test.ts test/rust-runner.test.ts test/search-v02.test.ts test/async-v02.test.ts test/arrival-replay.test.ts test/cli.test.ts",
     "test:packed": "node scripts/test-packed.ts",
     "check": "pnpm run fmt:check && pnpm run lint && pnpm run typecheck && pnpm test",
     "prepack": "pnpm run build",

@@ -4,19 +4,41 @@ Find and replay concurrency bugs in JavaScript and TypeScript models. ForkCheck 
 
 [Try the interactive checker](https://forkscript.com/forkcheck/web/) · [Agent guide](https://forkscript.com/forkcheck/llms.txt)
 
-## Reproduce a stale write
+## Reproduce a lost deposit
 
-Run these commands separately with Node.js 22 or newer. The first two deliberately exit with code 1.
+Run these commands separately with Node.js 22 or newer. The first deliberately exits with code 1.
 
 ```sh
-npx forkcheck scenario fencing-lock
-npx forkcheck scenario fencing-lock --replay 0,1,0,1,1
-npx forkcheck scenario fencing-lock --variant fixed
+npx forkcheck scenario bank-transfer
+npx forkcheck scenario bank-transfer --variant fixed
 ```
 
-Writer A pauses with token 1. Its lease expires, and writer B writes with token 2. When A resumes, storage accepts the stale token and moves the fence from 2 back to 1. The second command replays that one schedule. The fixed model rejects stale writes and passes all 14 modeled branches.
+The transfer reads the balance before waiting for approval. If a deposit clears during that wait, the transfer overwrites it. The trace names both arrivals. Copy the printed replay command to run that exact order again, prefixing it with `npx` if needed.
 
-For another failure, copy the command after `Replay:` and prefix it with `npx` if needed. Keep the model unchanged for replay. After a fix, rerun the full search without `--replay`.
+Model a pending operation with `check.io`. This smaller example keeps just the checking account.
+
+```ts
+import type { CheckAPI } from "forkcheck"
+
+export default function model(check: CheckAPI) {
+  check.exploreAsync(async () => {
+    let balance = 100
+    async function transfer() {
+      const before = balance
+      await check.io("transfer approved", () => undefined)
+      balance = before - 30
+    }
+    async function deposit() {
+      await check.io("deposit cleared", () => undefined)
+      balance += 20
+    }
+    await Promise.all([transfer(), deposit()])
+    return balance
+  }, balance => balance === 90 ? null : "Lost deposit")
+}
+```
+
+Move the read after approval and rerun the full search without `--replay`. Both arrival orders should pass. Verify that storage really provides the atomic update your model assumes.
 
 ## Start a model
 
@@ -92,51 +114,33 @@ File checks and replays resolve static relative imports such as `./bank`, `./ban
 | `watch(readState)`, `step(label)`, `locals(vars)` | Record shared state changes, events, and actor-local values. A step does not yield. |
 | `assert(condition, message)`, `assume(condition)`, `prune()` | Fail a branch, discard it on a false condition, or discard it unconditionally. |
 | `stateKey(() => [phase, count])` | Merge equivalent states at choices, steps, actor turns, and completion. |
-| `dedup(key)`, `visited(key)`, `stateKey(key)` | Mark an explicit checkpoint and prune duplicate visits. |
+| `dedup(key)` | Prune a repeat visit at an explicit checkpoint. |
+| `io(label, resolve)` | Inside async work, settle a Promise when the modeled operation arrives. |
 | `exploreAsync(work, verdict, options?)` | Explore an async function’s Promise schedules. Return `null` from the verdict on success or a failure message. |
 
 ## Promise order and replay
 
-`check.exploreAsync(work, verdict, { maxBranches, microtaskOrder })` drains Promise jobs in enqueue order by default (`"fifo"`). For example, the first of two already fulfilled promises wins `Promise.race`. Model external arrivals with a choice and deferred promises. This example checks both arrival orders.
+By default, `check.exploreAsync(work, verdict)` runs ready Promise jobs in enqueue order. The first entry in `Promise.race([Promise.resolve(1), Promise.resolve(2)])` always wins. A FIFO run with only ready jobs explores one schedule. JSON reports `deterministicFifoRegions` when ready jobs competed without an arrival choice.
 
-```ts
-import type { CheckAPI } from "forkcheck"
+When the queue empties, ForkCheck tries each pending `check.io` as the next arrival. It runs that callback, resolves its Promise with the return value or rejects it on a throw, and drains the resulting microtasks before choosing another arrival. For example, `await check.io("read balance", () => balance)` samples the balance **at arrival**. A retry created in a catch block competes only on paths that reached it.
 
-export default function model(check: CheckAPI) {
-  const first = check.choose("reply", ["A", "B"])
-  check.exploreAsync(async () => {
-    function gate() {
-      let open!: (value: string) => void
-      const wait = new Promise<string>(resolve => { open = resolve })
-      return { wait, open }
-    }
-    const a = gate(), b = gate()
-    const winner = Promise.race([a.wait, b.wait])
-    if (first === "A") a.open("A")
-    b.open("B")
-    if (first === "B") a.open("A")
-    return await winner
-  }, value => value === first ? null : "Wrong reply won")
-}
-```
+Allocate mutable state inside `work`. Only `check.io` is available there. Make fault choices before entering the region. Return the observed state to `verdict(value, schedule)`, which must return `null` or a failure string. The schedule records choices between arrivals and, in adversarial mode, ready jobs. Look for `taskLabels` and `jobLocations` in the async trace.
 
-Set `microtaskOrder: "adversarial"` to try arbitrary ready-job permutations. This stress test can produce impossible JavaScript executions. Confirm a failure under FIFO with realistic I/O ordering before treating it as a bug. Allocate mutable state inside the callback.
+Use `--microtask-order adversarial` to stress arbitrary ready-job permutations. These can be impossible in JavaScript. Confirm a finding under FIFO with realistic arrivals. A per-call `{ microtaskOrder: "fifo" | "adversarial" }` takes precedence over the CLI or API default.
 
-The verdict receives `(value, schedule)`. The numeric schedule is empty for FIFO and contains only choices in adversarial mode. In JSON, `jobIndices` and `jobLocations` cover every dispatch, including forced jobs. Locations use one-based lines and zero-based UTF-16 columns. Jobs without a model location have a null entry. Printed columns start at one.
-
-Use the full decision list for replay. A nonempty legacy schedule implies adversarial mode when the model omits the option. Replaying a late adversarial failure can cost more because the VM traces schedules through the recorded outcome and ForkCheck checks the picks.
+Replay follows the recorded picks directly. Keep the model and complete command unchanged. A legacy nonempty schedule implies adversarial order when no order is specified.
 
 Both VMs freeze `Date.now()` and `new Date()` at Unix epoch zero and seed `Math.random()` with zero. Use `--now-ms=1234 --seed 42` or `{ nowMs: 1234, seed: 42 }` for a different clock and stream. Use integral Date-range milliseconds and a nonnegative safe integer seed. Preserve these settings for replay. Timeouts still use real time.
 
 ## Search and exit codes
 
-The default `--strategy iddfs` uses a bounded hybrid. It searches breadth first through six decisions, queues up to 512 continuations per layer, and follows deeper or overflow paths depth first. Use `--strategy bfs` when you need a globally shortest failure and can afford the frontier, or `--strategy dfs` for depth first throughout.
+The default `--strategy hybrid` searches shallow layers breadth first, then follows deeper paths depth first to limit memory use. Use `--strategy bfs` when you need a globally shortest failure and can afford the frontier, or `--strategy dfs` for depth first throughout.
 
 The defaults allow 4,096 branches and 48 decisions per path. `--max-branches` also controls the schedule limit of each `exploreAsync` call. A per-call `{ maxBranches }` overrides that inner limit only. Use `--max-depth`, `--timeout-ms`, and `--max-live-objects` to tune the other limits. Use `--all --max-counterexamples 5` to collect up to five failures or `--record-tree --json` for the decision tree.
 
-The Rust search defaults to 4,000,000 live objects. TypeScript checks reachable objects at VM checkpoints when a limit is supplied. Both accept 1 through 4,294,901,759, but their heaps count objects differently. The TypeScript VM also limits pending promises to 10,000. For very large adversarial runs, split independent scenarios or use Rust.
+The two VMs count live objects differently. Large runs can hit a VM resource limit before exhausting their search budget. The diagnostic names the affected limit.
 
-For a finite graph, register a pure reader such as `check.stateKey(() => [step, ones])`. Equal keys must imply identical future behavior. Include relevant locals, inputs, and loop positions, especially when several callers use the same helper. ForkCheck adds the instrumented call site, actor suspension sites, statuses and captured locals. Manual checkpoints use only the supplied key. Use plain acyclic data. A lossy key can hide real failures, so test a known bug before trusting the reduction. `metrics.statesVisited` counts distinct keys, and `metrics.dedupPruned` counts duplicate visits. A shorter path may reopen a state with more depth left. Replay bypasses deduplication.
+For a finite graph, register a pure reader such as `check.stateKey(() => [step, ones])`. Equal keys must imply identical future behavior. Include relevant locals, inputs, and loop positions, especially when several callers use the same helper. ForkCheck adds the instrumented call site, actor suspension sites, statuses, daemon flags, captured locals and random cursor. Unknown call sites skip automatic reduction. Register the reader once. Manual checkpoints use only the supplied key. Use plain acyclic data. A lossy key can hide real failures, so test a known bug before trusting the reduction. `metrics.statesVisited` counts distinct keys, and `metrics.dedupPruned` counts duplicate visits. A shorter path may reopen a state with more depth left. Replay bypasses deduplication.
 
 | Exit | Meaning |
 | --- | --- |
@@ -168,11 +172,11 @@ if (failure) await replayFile("model.ts", failure.decisions)
 
 ForkCheck runs pure JS and erasable TypeScript in a confined ForkScript VM. Keep the exported function synchronous. Use `exploreAsync` for real Promise scheduling and `spawn` with `yield` for explicit boundaries. Numeric and string enums work. Base class declarations can use private instance fields with literal initializers and direct field access. Use a WeakMap for more complex private state and plain objects for namespaces. There are no host I/O calls, dynamic module loading, or external npm runtime imports. Stub storage, time, and network effects with explicit state and choices. Relative modules may refer to each other through deferred reads, such as mutually recursive functions. Avoid reading cyclic exports during initialization. Source strings and browser checks have no filesystem resolver.
 
-A pass covers only the actors, faults, and boundaries you modeled. Check that some branches completed and that assumptions reflect the real system. Search is bounded and cannot establish unbounded liveness or fairness. A truncated search is inconclusive.
+A pass covers only the actors, faults, and boundaries you modeled. Check that assumptions reflect the real system and that the intended paths were reached. Search is bounded and cannot establish unbounded liveness or fairness. A truncated search is inconclusive.
 
 ## Optional Rust runner
 
-The default `--vm auto` prefers the native runner and uses the bundled TypeScript VM when the runner is unavailable. Use `--vm ts` to force TypeScript or `--vm rust` to require Rust. To build locally, run these commands in the repository root.
+The default `--vm auto` prefers the native runner. It announces a fallback to TypeScript if discovery or launch fails. Errors after launch surface directly. Text and JSON results identify the VM used. Use `--vm ts` to force TypeScript or `--vm rust` to require Rust. To build locally, run these commands in the repository root.
 
 ```sh
 pnpm run build:rust
@@ -186,7 +190,7 @@ Run `pnpm run pack:runner` on each target to build its platform-specific npm tar
 
 ## Development
 
-This integration uses a sibling `../forkscript` checkout at `45962c7f1243a41e03dfaebed74703cff0ddce9a` for the bundled TS VM and the native crate. Build that checkout with Bun before installing ForkCheck. Use the pnpm version pinned in `package.json`. Packed consumers need only the resulting package and, optionally, the native runner.
+This integration uses a sibling `../forkscript` checkout at `1aed9895ab0f6227c7281b8f34a8eea82bc9eb7c` for the bundled TS VM and the native crate. Build that checkout with Bun before installing ForkCheck. Use the pnpm version pinned in `package.json`. Packed consumers need only the resulting package and, optionally, the native runner.
 
 ```sh
 (cd ../forkscript && bun install --frozen-lockfile && bun run build)

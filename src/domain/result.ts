@@ -207,6 +207,8 @@ const statFailPathsProblem = (report: {
 // oxlint-disable-next-line eslint/no-redeclare -- an Effect schema and the type it decodes to share one public name
 export const GuestExploreReport = Schema.Struct({
   reasons: Schema.Array(TruncationReason),
+  microtaskOrder: Schema.optionalKey(Schema.Literals(["fifo", "adversarial", "mixed"])),
+  deterministicFifoRegions: Schema.optionalKey(Schema.Natural),
   bounds: Schema.optionalKey(Bounds),
   actors: Schema.Array(ActorName),
   metrics: Schema.Struct(searchCounters),
@@ -222,9 +224,12 @@ export type GuestExploreReport = typeof GuestExploreReport.Type
 
 // oxlint-disable-next-line eslint/no-redeclare -- an Effect schema and the type it decodes to share one public name
 export const CheckResult = Schema.Struct({
+  vm: Schema.Literals(["ts", "rust"]),
   status: CheckStatus,
   truncated: Schema.Boolean,
   reasons: Schema.Array(TruncationReason),
+  microtaskOrder: Schema.optionalKey(Schema.Literals(["fifo", "adversarial", "mixed"])),
+  deterministicFifoRegions: Schema.optionalKey(Schema.Natural),
   bounds: Schema.optionalKey(Bounds),
   actors: Schema.Array(ActorName),
   metrics: CheckMetrics,
@@ -261,6 +266,8 @@ export const ProbeResult = Schema.Struct({
   status: CheckStatus,
   truncated: Schema.Boolean,
   reasons: Schema.Array(TruncationReason),
+  microtaskOrder: Schema.optionalKey(Schema.Literals(["fifo", "adversarial", "mixed"])),
+  deterministicFifoRegions: Schema.optionalKey(Schema.Natural),
   bounds: Schema.optionalKey(Bounds),
   counterexamples: Schema.Array(Counterexample),
   firstPassBranchPath: Schema.NullOr(BranchPath),

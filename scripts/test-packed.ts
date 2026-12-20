@@ -22,7 +22,7 @@ function cli(status: number, ...args: string[]): string {
   if (result.error) throw result.error
   assert.equal(result.status, status, `forkcheck ${args.join(" ")}\n${result.stderr}\n${result.stdout}`)
   if (status === 3) return result.stderr
-  assert.equal(result.stderr, "")
+  assert.match(result.stderr, /^(?:Rust runner unavailable\. Using the TypeScript VM\.\n)?$/u)
   return result.stdout
 }
 
@@ -77,7 +77,7 @@ try {
   for (const vm of runner ? ["ts", "rust"] : ["ts"]) {
     assert.match(cli(0, "promises.ts", "--vm", vm, "--seed", "42", "--now-ms=-123"), /PASS/u)
     const failed = cli(1, "promises.ts", "--vm", vm, "--seed", "42", "--now-ms=0")
-    assert.match(failed, /--seed 42 --now-ms=0 --replay 0,0/u)
+    assert.match(failed, /--seed 42 --now-ms=0 --microtask-order fifo --replay 0,0/u)
     assert.match(failed, /promises\.ts:3:/u)
   }
   const failure = cli(1, ...scenario)

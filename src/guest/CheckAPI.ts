@@ -91,9 +91,12 @@ export interface CheckAPI {
    */
   maybe(label: string): boolean
 
+  /** Inside exploreAsync, run this callback when its I/O arrives, after ready microtasks drain. */
+  io<T>(label: string, resolve: () => T): Promise<Awaited<T>>
+
   /**
-   * Drain Promise jobs in enqueue order. Choose external completion orders before entering
-   * the callback. The schedule is empty under FIFO and lists ready-job picks in adversarial mode.
+   * Explore I/O arrivals with FIFO microtasks by default. The schedule lists picks between
+   * competing arrivals and, in adversarial mode, competing ready jobs.
    */
   exploreAsync<T>(
     fn: () => Promise<T>,
@@ -118,15 +121,12 @@ export interface CheckAPI {
   /**
    * Memoize a pure state projection at choices, steps, scheduler turns and completion.
    * Include all data affecting future behavior, including hidden locals and loop counters.
-   * Passing a value instead marks just the current state, like dedup(value).
+   * Register the reader once. Use dedup(key) for explicit checkpoints.
    */
-  stateKey(keyOrReader: unknown): void
+  stateKey(read: () => unknown): void
 
   /** Expand this key once. A repeated key ends the current branch without a failure. */
   dedup(key: unknown): void
-
-  /** Alias for dedup(key). */
-  visited(key: unknown): void
 
   /**
    * Register a reader for shared state so every step and assertion failure

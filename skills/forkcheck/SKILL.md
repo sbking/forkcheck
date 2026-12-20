@@ -12,19 +12,19 @@ Use a small executable model to ask which ordering or fault breaks a specific sa
 1. Read the target code and tests. Identify shared state, the operations that must be atomic, where actors can interleave, which calls can fail before or after committing, and the invariant a user depends on. Record assumptions about retries, delivery, ordering, and durability.
 2. Write `[name].forkcheck.ts` with a synchronous default export accepting `check: CheckAPI`. Import types with `import type { CheckAPI } from "forkcheck"`. Import pure helpers from relative TS/JS files when possible. Replace the network, clock, storage, and other I/O with explicit in-memory state. Make relevant faults decisions with `maybe` or `choose`. Bound loops, requests, and actors.
 3. Run `npx forkcheck [name].forkcheck.ts`. Use `npx forkcheck list` and `npx forkcheck show fencing-lock --variant fixed` for examples. Use `--json` for machine-readable traces and metrics.
-4. Confirm that the buggy version fails for the intended reason. Copy the printed `Replay: forkcheck ... --replay ...` command, prefixing it with `npx` if the binary is only available through npm. Preserve the exact model, decision list and any `--seed` and `--now-ms` options. Date and Math.random start at fixed defaults of zero. For async cases use `counterexamples[0].decisions`, which includes the microtask schedule. `branchPath` alone cannot replay it.
-5. Fix the implementation and update the model to match the fix. Rerun the full search without `--replay`. Require `PASS` with meaningful completed branches. Never weaken the assertion, hide an ordering with `assume`, or drop a fault to make the check pass. Keep the failing example as a regression test when practical. Report the invariant, failing schedule, assumptions, bounds, and final verdict.
+4. Confirm that the buggy version fails for the intended reason. Copy the printed `Replay: forkcheck ... --replay ...` command, prefixing it with `npx` if the binary is only available through npm. Preserve the exact model, decision list, VM, order, clock, seed and limits. Date and Math.random start at fixed defaults of zero. For async cases use `counterexamples[0].decisions`, which includes the microtask schedule. `branchPath` alone cannot replay it.
+5. Fix the implementation and update the model to match the fix. Rerun the full search without `--replay`. For terminating models, require `PASS` with meaningful completed branches. For a finite cycle, check the reachable states and duplicate visits below. Never weaken the assertion, hide an ordering with `assume`, or drop a fault to make the check pass. Keep the failing example as a regression test when practical. Report the invariant, failing schedule, assumptions, bounds, and final verdict.
 
 Exit codes are `0` for `PASS`, `1` for a counterexample, `2` for `TRUNCATED` or `VACUOUS`, and `3` for an error. If every branch hits `check.assume(false)` or `check.prune()`, investigate the assumptions. Use `--allow-vacuous` only when zero completions are intentional.
 
-Choose `--strategy iddfs|dfs|bfs`. The default `iddfs` searches shallow layers first, then switches to depth first to bound memory. Use `bfs` for a shortest path or `dfs` for a narrow frontier. `--vm auto` prefers Rust and falls back to TypeScript. `--max-branches` also sets each `exploreAsync` budget unless you pass a per-call override. A truncated search is inconclusive. Read the reported limit before raising it.
+Choose `--strategy hybrid|dfs|bfs`. The default `hybrid` searches shallow layers first, then switches to depth first to bound memory. Use `bfs` for a shortest path or `dfs` for a narrow frontier. `--vm auto` prefers Rust and falls back to TypeScript. `--max-branches` also sets each `exploreAsync` budget unless you pass a per-call override. A truncated search is inconclusive. Read the reported limit before raising it.
 
 ## CheckAPI
 
 - `check.spawn(name, body, { daemon: true })` creates a synchronous actor. Omit the options for ordinary actors. Only use a daemon for a consumer that can legitimately remain blocked.
 - `check.yield(event?, detail?)` suspends the current actor. A plain object captures locals. `check.waitUntil(predicate)` blocks an actor until the predicate holds. `check.join()` runs actors before a final assertion. An ordinary actor still blocked at quiescence fails with a deadlock.
 - `check.choose(label, options)` forks over a nonempty list. `check.maybe(label)` tries false and true. `check.assume(condition)` discards impossible branches.
-- `check.stateKey(() => [phase, count])` merges equivalent states at choices, steps, actor turns, and completion. Include every value that can affect future behavior, especially hidden locals and loop positions. An incomplete key can hide bugs. Check a known failing case first. Use `check.dedup(key)` or `check.visited(key)` for manual checkpoints. Replay skips pruning by key.
+- `check.stateKey(() => [phase, count])` merges equivalent states at choices, steps, actor turns, and completion. Include every value that can affect future behavior, especially hidden locals and loop positions. An incomplete key can hide bugs. Check a known failing case first. Register the reader once. Use `check.dedup(key)` for manual checkpoints. Replay skips pruning by key.
 - `check.watch(() => ({ ... }))` snapshots shared state at steps and failures. `check.step(event)` records an event without yielding. `check.locals({ ... })` records actor-local values.
 - `check.assert(condition, message)` fails the current branch. `check.exploreAsync(asyncWork, verdict, { maxBranches, microtaskOrder })` explores Promise schedules. The verdict receives the returned value and schedule and returns `null` for success or a failure message.
 
@@ -56,34 +56,46 @@ export default function model(check: CheckAPI) {
 
 Model the fix by having the recipient atomically deduplicate a stable ID on every attempt, including retries. Keep the pause and the lost acknowledgment.
 
-## Promise order
+## Competing replies and retries
 
-The default `microtaskOrder: "fifo"` runs jobs in enqueue order. The schedule is `[]` even when multiple awaits resume. Inspect `jobLocations` for the corresponding source lines. To model network order, choose the first reply with `check.choose` outside the callback. Inside, make one deferred Promise per reply, start the requests, then resolve the promises in that order. Await a completed operation before opening the next gate if the protocol requires it. Run `forkcheck show bank-transfer` for an example.
-
-Use `microtaskOrder: "adversarial"` only to stress arbitrary ready-job orders. Confirm any finding against legal external arrivals. Both VMs accept `--max-live-objects`. The TypeScript VM has an independent pending-Promise limit.
-
-## A real async read-modify-write race
-
-Keep the exported model synchronous. Allocate mutable state inside the async callback so schedules start from the same state.
+Keep mutable state inside async work. Only `check.io` may be called there. Make choices before the call, then return data to the verdict. An omitted verdict return is an error.
 
 ```ts
 import type { CheckAPI } from "forkcheck"
 
 export default function model(check: CheckAPI) {
   check.exploreAsync(async () => {
-    let count = 0
-    async function increment() {
-      const before = count
-      await Promise.resolve()
-      count = before + 1
+    let balance = 0
+    async function deposit(id: string) {
+      const before = await check.io("read " + id, () => balance)
+      await check.io("write " + id, () => { balance = before + 10 })
     }
-    await Promise.all([increment(), increment()])
-    return count
-  }, count => count === 2 ? null : "Lost increment")
+    await Promise.all([deposit("A"), deposit("B")])
+    return balance
+  }, balance => balance === 20 ? null : "Lost deposit")
 }
 ```
 
-Try moving the read and write into one atomic update after the await. Confirm that the production store actually provides that atomic operation.
+The callback runs at arrival. A throw rejects the Promise. If a catch block starts another `check.io`, the retry becomes eligible on that path. Test an atomic increment at the write and confirm the store supports it.
+
+FIFO drains ready microtasks before choosing the next pending arrival. Already settled promises alone give one schedule. Read the arrival labels in the trace. Use `--microtask-order adversarial` for the older stress search, which can reorder ready jobs in ways JavaScript cannot. A per-call `microtaskOrder` overrides the flag. Confirm failures with realistic FIFO arrivals.
+
+## Check a finite cycle
+
+```ts
+import type { CheckAPI } from "forkcheck"
+
+export default function model(check: CheckAPI) {
+  let phase = 0
+  check.stateKey(() => phase)
+  while (true) {
+    if (check.maybe("advance")) phase = (phase + 1) % 3
+    check.assert(phase >= 0 && phase < 3, "invalid phase")
+  }
+}
+```
+
+This graph has three reachable states and no terminal state. A `PASS` with `completed: 0` is expected when revisits close every path. Check `statesVisited`, `dedupPruned` and `assumptionsPruned` together. An assumption that discards all paths gives `VACUOUS`. When a loop reaches `maxDepth`, look for missing or unbounded state before raising the limit.
 
 ## Scope
 

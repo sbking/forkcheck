@@ -5,5 +5,6 @@ export class GuestProtocolError extends Schema.TaggedError<GuestProtocolError, {
   {
     operation: Schema.String,
     message: Schema.String,
+    vm: Schema.optionalKey(Schema.Literals(["ts", "rust"])),
   }
 ) {}

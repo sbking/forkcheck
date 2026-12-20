@@ -34,6 +34,7 @@ const rootStatOf = (result: CheckResult): PrefixStat => {
 
 const untimed = <A extends { readonly metrics: { readonly elapsedMs: number } }>(result: A) => ({
   ...result,
+  vm: undefined,
   metrics: { ...result.metrics, elapsedMs: 0 },
 })
 
@@ -100,7 +101,7 @@ describe.runIf(rustAvailable)("TypeScript VM ↔ Rust VM parity", () => {
             { concurrency: 2 }
           )
 
-          assert.deepStrictEqual(rust, ts)
+          assert.deepStrictEqual({ ...rust, vm: "ts" }, ts)
 
           for (const failure of ts.counterexamples) {
             const [tsReplay, rustReplay] = yield* Effect.all(
@@ -111,7 +112,7 @@ describe.runIf(rustAvailable)("TypeScript VM ↔ Rust VM parity", () => {
               { concurrency: 2 }
             )
 
-            assert.deepStrictEqual(rustReplay, tsReplay)
+            assert.deepStrictEqual({ ...rustReplay, vm: "ts" }, tsReplay)
             assert.deepStrictEqual(rustReplay.counterexamples, [failure])
           }
 
@@ -164,7 +165,7 @@ describe.runIf(rustAvailable)("TypeScript VM ↔ Rust VM parity", () => {
           assert.deepStrictEqual(rust.prefixStats, ts.prefixStats)
           assert.deepStrictEqual(rust.metrics, ts.metrics)
           assert.deepStrictEqual(rust.counterexamples, ts.counterexamples)
-          assert.deepStrictEqual(rust, ts)
+          assert.deepStrictEqual({ ...rust, vm: "ts" }, ts)
 
           const root = rootStatOf(ts)
           assert.deepStrictEqual(ts.reasons, [])

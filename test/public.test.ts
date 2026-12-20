@@ -44,15 +44,22 @@ it.effect("the Promise API and browser layer agree on the built-in models", () =
   })
 )
 
-it.effect("the offline guide contains two runnable, replayable bugs", () =>
+it.effect("the offline guide replays two bugs and closes a three-state cycle", () =>
   Effect.gen(function* guideModels() {
     const models = [...agentGuide.matchAll(examples)]
-    assert.lengthOf(models, 2)
+    assert.lengthOf(models, 3)
 
-    for (const match of models) {
+    for (const [index, match] of models.entries()) {
       const source = match.groups?.source
       assert.isDefined(source)
       const found = yield* Effect.promise(() => browser.checkSource(source))
+      if (index === 2) {
+        assert.strictEqual(found.status, "PASS")
+        assert.strictEqual(found.metrics.statesVisited, 3)
+        assert.strictEqual(found.metrics.completed, 0)
+        assert.isAbove(found.metrics.dedupPruned, 0)
+        continue
+      }
       const [failure] = found.counterexamples
       assert.isDefined(failure)
       const repeated = yield* Effect.promise(() => browser.replay(source, failure.decisions))

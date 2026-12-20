@@ -7,6 +7,7 @@ export class GuestExecutionError extends Schema.TaggedError<GuestExecutionError,
   {
     kind: Schema.String,
     message: Schema.String,
+    vm: Schema.optionalKey(Schema.Literals(["ts", "rust"])),
     modelLocation: Schema.optionalKey(SourceLocation),
   }
 ) {}

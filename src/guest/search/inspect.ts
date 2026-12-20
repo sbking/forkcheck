@@ -42,6 +42,7 @@ export function inspectPath(config: InspectConfig, loadModel: () => unknown) {
 
     runModel(Search, loadModel, {
       maxBranches: config.maxBranches,
+      microtaskOrder: config.microtaskOrder,
       observe: true,
       fork: (request, session) => {
         const depth = session.branchPath.length
@@ -54,7 +55,10 @@ export function inspectPath(config: InspectConfig, loadModel: () => unknown) {
           Search.prune()
         }
         const requested = depth < config.branchPath.length ? (config.branchPath[depth] ?? 0) : 0
-        const chosen = Math.max(0, Math.min(request.optionCount - 1, requested))
+        if (requested >= request.optionCount) {
+          throw new Error(`Unavailable ${request.kind} index ${requested} at depth ${depth}. Found ${request.optionCount} options.`)
+        }
+        const chosen = requested
         const snapshotBefore = session.snapshot()
         spine.push({
           depth,

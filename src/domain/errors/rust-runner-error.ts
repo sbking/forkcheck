@@ -8,6 +8,7 @@ export class RustRunnerError extends Schema.TaggedError<RustRunnerError, { reado
       "UnreadableBinary",
       "Unavailable",
       "SpawnFailed",
+      "TransportFailed",
       "ExitedAbnormally",
       "MalformedOutput",
     ]),

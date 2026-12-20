@@ -34,11 +34,15 @@ const searchFlags = {
     Flag.withDescription("ForkScript VM to run the search on"),
     Flag.withDefault("auto")
   ),
-  strategy: Flag.Literals("strategy", ["iddfs", "bfs", "dfs"]).pipe(
+  microtaskOrder: Flag.Literals("microtask-order", ["fifo", "adversarial"]).pipe(
+    Flag.withDescription("Default Promise job order. Adversarial mode can reorder settled jobs."),
+    Flag.optional
+  ),
+  strategy: Flag.Literals("strategy", ["hybrid", "bfs", "dfs"]).pipe(
     Flag.withDescription(
-      "iddfs searches shallow layers then uses DFS. Use bfs for a shortest path or dfs for depth first."
+      "hybrid searches shallow layers then uses DFS. Use bfs for a shortest path or dfs for depth first."
     ),
-    Flag.withDefault("iddfs")
+    Flag.withDefault("hybrid")
   ),
   timeoutMs: Flag.Int("timeout-ms").pipe(Flag.withDescription("VM timeout in milliseconds"), Flag.optional),
   maxLiveObjects: Flag.Int("max-live-objects").pipe(Flag.withDescription("VM live-object limit"), Flag.optional),
@@ -76,7 +80,8 @@ const searchFlags = {
 
 interface SearchFlags {
   readonly vm: VmKind
-  readonly strategy: "iddfs" | "bfs" | "dfs"
+  readonly microtaskOrder: Option.Option<"fifo" | "adversarial">
+  readonly strategy: "hybrid" | "bfs" | "dfs"
   readonly allowVacuous: boolean
   readonly maxLiveObjects: Option.Option<number>
   readonly seed: Option.Option<number>
@@ -93,6 +98,7 @@ interface SearchFlags {
 
 const replayOptionsOf = (flags: SearchFlags): ReplayOptions => ({
   vm: flags.vm,
+  ...(Option.isSome(flags.microtaskOrder) ? { microtaskOrder: flags.microtaskOrder.value } : {}),
   ...(Option.isSome(flags.seed) ? { seed: flags.seed.value } : {}),
   ...(Option.isSome(flags.nowMs) ? { nowMs: flags.nowMs.value } : {}),
   ...(Option.isSome(flags.timeoutMs) ? { timeoutMs: flags.timeoutMs.value } : {}),
@@ -136,33 +142,48 @@ interface CheckTarget {
 const report = Effect.fnUntraced(function* report(flags: SearchFlags, targets: readonly CheckTarget[]) {
   const counts: Record<Status, number> = { PASS: 0, COUNTEREXAMPLE: 0, TRUNCATED: 0, VACUOUS: 0, ERROR: 0 }
   const multiple = targets.length > 1
+  let reportedFallback = false
 
   const runTarget = Effect.fnUntraced(function* runTarget(target: CheckTarget) {
     const outcome = yield* Effect.result(target.run)
     const heading = multiple ? `${target.name}\n` : ""
+
+    const effectiveVm = Result.isSuccess(outcome)
+      ? outcome.success.vm
+      : "vm" in outcome.failure
+        ? outcome.failure.vm
+        : undefined
+    if (flags.vm === "auto" && effectiveVm === "ts" && !reportedFallback) {
+      reportedFallback = true
+      yield* Console.error("Rust runner unavailable. Using the TypeScript VM.")
+    }
 
     if (Result.isFailure(outcome)) {
       counts.ERROR += 1
       const error = yield* diagnostic(outcome.failure, target.source)
 
       if (!flags.json) {
-        yield* Console.error(heading + error)
+        yield* Console.error(heading + (effectiveVm ? `VM: ${effectiveVm}\n` : "") + error)
       }
 
-      return { status: "ERROR" as const, error }
+      return { status: "ERROR" as const, error, ...(effectiveVm ? { vm: effectiveVm } : {}) }
     }
 
     const result = outcome.success
     counts[result.status] += 1
 
     if (!flags.json) {
-      const vm = flags.vm === "auto" ? "" : ` --vm ${flags.vm}`
+      const vm = ` --vm ${result.vm}`
+      const order = Option.getOrUndefined(flags.microtaskOrder) ?? result.microtaskOrder
+      const microtasks = order && order !== "mixed" ? ` --microtask-order ${order}` : ""
+      const objects = Option.isSome(flags.maxLiveObjects) ? ` --max-live-objects ${flags.maxLiveObjects.value}` : ""
 
       const seed = Option.isSome(flags.seed) ? ` --seed ${flags.seed.value}` : ""
       const clock = Option.isSome(flags.nowMs) ? ` --now-ms=${flags.nowMs.value}` : ""
       const formatted = formatResult(
         result,
-        (decisions) => `forkcheck ${target.command}${vm}${seed}${clock} --replay ${quoteShellArg(decisions)}`
+        (decisions) =>
+          `forkcheck ${target.command}${vm}${seed}${clock}${objects}${microtasks} --replay ${quoteShellArg(decisions)}`
       )
 
       yield* Console.log(heading + formatted)

@@ -124,6 +124,8 @@ const traceEvents = <S extends Schema.Top, F extends Schema.Top>(snapshot: S, fr
   const Async = Schema.Struct({
     kind: Schema.Literal("async"),
     schedule: Schema.Array(Schema.Int),
+    microtaskOrder: Schema.optionalKey(Schema.Literals(["fifo", "adversarial"])),
+    taskLabels: Schema.optionalKey(Schema.Array(Schema.NullOr(Schema.String))),
     jobIndices: Schema.optionalKey(Schema.Array(Schema.Natural)),
     jobLocations: Schema.optionalKey(Schema.Array(Schema.NullOr(SourceLocation))),
     value: Schema.String,

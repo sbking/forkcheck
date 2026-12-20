@@ -1,0 +1,14 @@
+# Changelog
+
+## 0.2 (unreleased)
+
+### Migrating from 0.1
+
+- `exploreAsync` drains ready Promise jobs in **FIFO** order by default. A race between two already fulfilled promises now has one winner. Model competing external completions with `await check.io("read", () => value)`. For the old stress search, use `--microtask-order adversarial` or set `microtaskOrder` on the call. A per-call setting takes precedence. Adversarial findings can include impossible JavaScript job orders.
+- Keep choices, steps, assertions and watchers outside async work. Inside it, use `check.io` for arrivals and return data to the verdict. A verdict must return a failure string or `null`.
+- The new default search strategy is `hybrid`. It searches shallow layers first, then switches to depth first. Choose `--strategy bfs` if a shortest counterexample matters or `--strategy dfs` for depth first throughout.
+- Searches discarded entirely by assumptions or explicit pruning now report `VACUOUS` and exit **2**. Review `metrics.assumptionsPruned` before choosing `--allow-vacuous`. A finite cycle closed by state reduction can pass with zero terminal branches.
+- Register one pure reader with `check.stateKey(() => state)` for automatic state reduction. For a manual checkpoint use `check.dedup(key)`. These are the only two forms. Review that equal keys imply the same possible future behavior.
+- Time and random draws are deterministic by default. Use `--now-ms` and `--seed` to select other inputs. Replay the printed command with the same model. Promise replay now follows the recorded picks directly. Old nonempty Promise schedules select adversarial order if no order is specified.
+- `--vm auto` prefers the native runner and announces a fallback to TypeScript when discovery or launch fails. Errors after launch surface directly. Results include the effective VM, async order when applicable, and the responsible bound for truncated searches.
+- The outer branch budget also sets each async region's limit unless the call supplies `maxBranches`. Both VMs support `--max-live-objects`. Out-of-range inspection indices now fail explicitly.

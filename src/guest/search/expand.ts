@@ -66,6 +66,7 @@ export function expandPrefix(config: ExpandConfig, loadModel: () => unknown) {
   ).run(() => {
     runModel(Search, loadModel, {
       maxBranches: config.maxBranches,
+      microtaskOrder: config.microtaskOrder,
       observe: false,
       fork: (request, session) => {
         const branchPath = session.branchPath

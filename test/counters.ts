@@ -30,7 +30,7 @@ export const exactCounterCases: readonly ExactCounterCase[] = [
   {
     name: "empty async schedule",
     source: model("  m.exploreAsync(async () => 7, (value) => (value === 7 ? 'seven' : null))"),
-    counters: { search: [2, 1, 0], replay: [2, 1, 0], probe: { prefix: [0], counters: [2, 1, 0] } },
+    counters: { search: [2, 1, 0], replay: [1, 0, 0], probe: { prefix: [0], counters: [2, 1, 0] } },
   },
   {
     name: "branching async schedule",
@@ -42,7 +42,7 @@ export const exactCounterCases: readonly ExactCounterCase[] = [
       "    return log.join(',')",
       "  }, (value) => (value === '2,1' ? 'reordered' : null), { microtaskOrder: 'adversarial' })"
     ),
-    counters: { search: [7, 14, 14], replay: [7, 9, 8], probe: { prefix: [0], counters: [6, 11, 11] } },
+    counters: { search: [7, 14, 14], replay: [1, 0, 0], probe: { prefix: [0], counters: [6, 11, 11] } },
   },
   {
     name: "bounded async schedule with two ready jobs",

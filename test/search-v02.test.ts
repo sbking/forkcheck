@@ -58,7 +58,7 @@ for (const vm of vms) {
       assert.equal(result.metrics.branches, 16)
       const full = await checkSource(model('for(let i=0;i<9;i++) c.maybe("bit")'), {
         vm,
-        strategy: "iddfs",
+        strategy: "hybrid",
         recordTree: true,
         maxTreeNodes: 2000,
       })
@@ -106,9 +106,9 @@ for (const vm of vms) {
     it("merges equivalent keys, preserves types and skips memoization during replay", async () => {
       const source = model(`
         const alternate = c.maybe("path")
-        c.visited(alternate ? {b:2, a:1} : {a:1, b:2})
+        c.dedup(alternate ? {b:2, a:1} : {a:1, b:2})
         c.dedup("1")
-        c.stateKey(1)
+        c.dedup(1)
         c.assert(!c.maybe("fail"), "failure")
       `)
       const result = await checkSource(source, { vm, findAll: true })

@@ -6,7 +6,10 @@ import type { Counterexample, SnapshotDiff, TraceEvent } from "./domain/trace.ts
 const banner = (result: CheckResult): string =>
   Match.value(result.status).pipe(
     Match.when("PASS", () => "PASS (all modeled branches explored)"),
-    Match.when("COUNTEREXAMPLE", () => `COUNTEREXAMPLE FOUND (${result.counterexamples[0]?.depth ?? 0} decisions)`),
+    Match.when(
+      "COUNTEREXAMPLE",
+      () => `COUNTEREXAMPLE FOUND (${result.counterexamples[0]?.decisions.length ?? 0} decisions)`
+    ),
     Match.when(
       "VACUOUS",
       () => "VACUOUS (all branches pruned, no completions). Check assumptions or use --allow-vacuous."
@@ -62,14 +65,16 @@ const traceEventLines = (event: TraceEvent, stepNumber: number): string[] => {
 
     case "async": {
       const jobs =
-        event.jobLocations?.flatMap((location, index) =>
-          location === null
-            ? []
-            : [
-                `       job ${event.jobIndices?.[index] ?? event.schedule[index] ?? 0} at ${location.file ?? "model.ts"}:${location.line}:${location.column + 1}`,
-              ]
-        ) ?? []
-      return [`     ↳ async schedule [${event.schedule.join(",")}] → ${event.value}${line}`, ...jobs]
+        event.jobLocations?.flatMap((location, index) => {
+          const task = event.taskLabels?.[index]
+          if (task) return [`       I/O arrived · ${task}`]
+          if (!location) return []
+          const label =
+            event.microtaskOrder === "fifo" ? "" : `job ${event.jobIndices?.[index] ?? event.schedule[index] ?? 0} `
+          return [`       ${label}at ${location.file ?? "model.ts"}:${location.line}:${location.column + 1}`]
+        }) ?? []
+      const mode = event.microtaskOrder === "adversarial" ? " [adversarial]" : ""
+      return [`     ↳ async${mode} schedule [${event.schedule.join(",")}] → ${event.value}${line}`, ...jobs]
     }
 
     case "assert": {
@@ -106,6 +111,9 @@ export const formatResult = (result: CheckResult, replayCommand?: (decisions: st
   const summary = [
     banner(result),
     [
+      `VM: ${result.vm}`,
+      ...(result.microtaskOrder ? [`microtasks: ${result.microtaskOrder}`] : []),
+      ...(metrics.assumptionsPruned ? [`assumptions pruned: ${metrics.assumptionsPruned}`] : []),
       `branches: ${metrics.branches}`,
       `completed: ${metrics.completed}`,
       `schedule forks: ${metrics.scheduleForks}`,
@@ -117,11 +125,21 @@ export const formatResult = (result: CheckResult, replayCommand?: (decisions: st
     ].join(" | "),
   ]
 
-  const bound = result.bounds?.length
-    ? result.bounds.map(({ name, limit, raiseWith }) => `Bound reached: ${name}=${limit} (raise with ${raiseWith})`)
-    : result.truncated
-      ? [`Bound reached: ${result.reasons.join(", ")}`]
-      : []
+  const remedies = new Map<string, string[]>()
+  for (const { name, limit, raiseWith } of result.bounds ?? []) {
+    const group = remedies.get(raiseWith) ?? []
+    group.push(`${name}=${limit}`)
+    remedies.set(raiseWith, group)
+  }
+  const bound = Array.from(remedies, ([flag, limits]) => `Bound reached: ${limits.join(", ")} (raise with ${flag})`)
+  if (result.truncated && bound.length === 0) bound.push(`Bound reached: ${result.reasons.join(", ")}`)
+  if (result.reasons.includes("maxDepth") && metrics.statesVisited === 0)
+    bound.push("For cycles, use check.stateKey(() => state) with every value that affects future behavior.")
+  if (result.deterministicFifoRegions) {
+    bound.push(
+      "FIFO ran 1 schedule per region with competing microtasks. Model arrivals with check.io or stress job order with --microtask-order adversarial."
+    )
+  }
   const failures = result.counterexamples.flatMap((failure) => counterexampleLines(failure, replayCommand))
 
   return [...summary, ...bound, ...failures].join("\n")

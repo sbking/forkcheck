@@ -15,7 +15,19 @@ const program = Effect.gen(function* buildPackage() {
   yield* Effect.promise(() =>
     build({
       configFile: false,
-      plugins: [hostTypedArrays],
+      plugins: [
+        hostTypedArrays,
+        {
+          // Let the bundler prune the Effect barrel without bundling a private
+          // copy of Effect. All retained modules use the consumer's runtime.
+          name: "forkcheck-effect-imports",
+          resolveId(id, importer) {
+            if (importer?.endsWith("/effect/dist/index.js") && id.startsWith("./") && id.endsWith(".js")) {
+              return { id: "effect/" + id.slice(2, -3), external: true, moduleSideEffects: false }
+            }
+          },
+        },
+      ],
       ssr: { noExternal: true },
       build: {
         target: "node22",
@@ -24,8 +36,7 @@ const program = Effect.gen(function* buildPackage() {
         minify: true,
         rolldownOptions: {
           input: entries,
-          external: (id) =>
-            id.startsWith("node:") || id === "effect" || id.startsWith("effect/") || id === "acorn" || id === "sucrase",
+          external: (id) => id.startsWith("node:") || id.startsWith("effect/") || id === "acorn" || id === "sucrase",
           output: { format: "es", entryFileNames: "[name].js", chunkFileNames: "chunks/[name]-[hash].js" },
         },
       },

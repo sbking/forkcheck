@@ -49,7 +49,7 @@ export type TraceEvent =
   | Step
   | ({ kind: "choice"; label: string; index: number; value: string; optionsCount: number } & Located)
   | ({ kind: "schedule"; actor: string; actorId: number; index: number; readyActors: Array<string> } & Located)
-  | ({ kind: "async"; schedule: Array<number>; value: string; jobIndices: number[]; jobLocations: Array<AsyncLocation | null> } & Located)
+  | ({ kind: "async"; microtaskOrder: "fifo" | "adversarial"; taskLabels?: Array<string | null>; schedule: Array<number>; value: string; jobIndices: number[]; jobLocations: Array<AsyncLocation | null> } & Located)
   | ({ kind: "assert"; message: string; snapshot?: Snapshot } & Located)
 
 export interface ForkOption {
@@ -92,7 +92,9 @@ export interface SessionHooks {
   /** Called after a fork's decision and trace event are recorded. */
   readonly forked?: (kind: ForkKind, edgeLabel: string, label: string, session: Session) => void
   /** In replay, the async schedule to drive `exploreAsync` with instead of exploring every interleaving. */
-  readonly replayAsync?: (session: Session) => { index: number; schedule: number[] }
+  readonly replayAsync?: (session: Session) => { index: number; schedule: number[]; fifoTasks: boolean }
+  readonly asyncCoverage?: (order: "fifo" | "adversarial", deterministic: boolean) => void
+  readonly microtaskOrder?: "fifo" | "adversarial" | undefined
   readonly maxBranches: number
   readonly asyncTruncated?: (limit: number, overridden: boolean) => void
   readonly visit?: (key: string, session: Session) => void
@@ -123,6 +125,7 @@ export interface ActorFrame {
   /** 1-based model line of the actor's latest instrumented call (its spawn line before it starts); 0 unknown. */
   line: number
   site: number
+  readonly daemon: boolean
   status: FrameStatus
   /** JSON text of the `EncodedTree` of the actor's latest `locals(...)` or plain-object `yield` detail. */
   locals: string | null
@@ -150,7 +153,8 @@ export interface QueuedBranch {
 }
 
 export interface ExploreConfig {
-  readonly strategy: "iddfs" | "bfs" | "dfs"
+  readonly strategy: "hybrid" | "bfs" | "dfs"
+  readonly microtaskOrder?: "fifo" | "adversarial" | undefined
   readonly maxBranches: number
   readonly maxDepth: number
   readonly maxCounterexamples: number
@@ -165,12 +169,14 @@ export interface ExploreConfig {
 }
 
 export interface InspectConfig {
+  readonly microtaskOrder?: "fifo" | "adversarial" | undefined
   readonly maxBranches: number
   readonly branchPath: Array<number>
   readonly maxDepth: number
 }
 
 export interface ExpandConfig {
+  readonly microtaskOrder?: "fifo" | "adversarial" | undefined
   readonly maxBranches: number
   readonly prefix: Array<number>
   readonly maxNodes: number

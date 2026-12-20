@@ -132,13 +132,61 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
     }).pipe(Effect.scoped)
   )
 
+  it.effect("reports FIFO coverage and preserves nondefault settings on replay", () =>
+    Effect.gen(function* asyncReplay() {
+      const fs = yield* FileSystem.FileSystem
+      const dir = yield* fs.makeTempDirectoryScoped()
+      const file = `${dir}/race.ts`
+      yield* fs.writeFileString(
+        file,
+        `export default c => c.exploreAsync(
+        async () => await Promise.race([Promise.resolve(1), Promise.resolve(2)]),
+        value => value === 1 ? null : "second")`
+      )
+      const fifo = yield* runCli([file, "--vm", "ts"])
+      assert.strictEqual(fifo.exitCode, 0)
+      assert.include(fifo.stdout, "FIFO ran 1 schedule")
+      const args = [
+        file,
+        "--vm",
+        "ts",
+        "--seed",
+        "42",
+        "--now-ms=-123",
+        "--max-live-objects",
+        "200000",
+        "--microtask-order",
+        "adversarial",
+      ]
+      const failure = yield* runCli(args)
+      assert.strictEqual(failure.exitCode, 1, failure.stderr)
+      assert.include(failure.stdout, "[adversarial]")
+      assert.include(failure.stdout, args.slice(1).join(" ") + " --replay 2,2,1,0")
+      const replayed = yield* runCli([...args, "--replay", "2,2,1,0", "--json"])
+      assert.strictEqual(replayed.exitCode, 1, replayed.stderr)
+      assert.include(replayed.stdout, '"microtaskOrder": "adversarial"')
+    }).pipe(Effect.scoped)
+  )
+
   it.effect("auto falls back for missing runners and never hides a failing executable", () =>
     Effect.gen(function* automaticVm() {
       const fs = yield* FileSystem.FileSystem
       const dir = yield* fs.makeTempDirectoryScoped()
       const env = { FORKCHECK_RUST_RUNNER: `${dir}/runner` }
       const args = ["scenario", "fencing-lock", "--variant", "fixed"]
-      assert.strictEqual((yield* runCli([...args, "--vm", "auto"], env)).exitCode, 0)
+      const fallback = yield* runCli([...args, "--vm", "auto", "--json"], env)
+      assert.strictEqual(fallback.exitCode, 0)
+      assert.include(fallback.stderr, "Using the TypeScript VM")
+      assert.include(fallback.stdout, '"vm": "ts"')
+      const limited = yield* runCli([...args, "--max-live-objects", "100", "--json"], env)
+      assert.strictEqual(limited.exitCode, 3)
+      assert.include(limited.stdout, '"vm": "ts"')
+      assert.include(limited.stderr, "Using the TypeScript VM")
+      yield* fs.writeFileString(env.FORKCHECK_RUST_RUNNER, "#!/nonexistent/interpreter\n")
+      yield* fs.chmod(env.FORKCHECK_RUST_RUNNER, 0o755)
+      const launchFailure = yield* runCli(args, env)
+      assert.strictEqual(launchFailure.exitCode, 0)
+      assert.include(launchFailure.stdout, "VM: ts")
       yield* fs.writeFileString(env.FORKCHECK_RUST_RUNNER, "#!/bin/sh\ncat >/dev/null\nexit 17\n")
       yield* fs.chmod(env.FORKCHECK_RUST_RUNNER, 0o755)
       const broken = yield* runCli(args, env)
@@ -159,6 +207,7 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
       assert.include(timed.stderr, "timeoutMs=50 (raise with --timeout-ms)")
       for (const vm of process.env.FORKCHECK_REQUIRE_RUST === "1" ? ["ts", "rust"] : ["ts"]) {
         const limited = yield* runCli(["scenario", "fencing-lock", "--vm", vm, "--max-live-objects", "100"])
+        assert.include(limited.stderr, `VM: ${vm}`)
         assert.include(limited.stderr, "ObjectLimitExceeded")
         assert.strictEqual(limited.exitCode, 3)
         assert.include(limited.stderr, "maxLiveObjects=100 (raise with --max-live-objects")
@@ -206,7 +255,7 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
       const example = yield* runCli([file])
       assert.strictEqual(example.exitCode, 1, example.stderr)
       assert.include(example.stdout, "One increment was lost")
-      assert.include(example.stdout, `Replay: forkcheck check '${file}' --replay `)
+      assert.include(example.stdout, `Replay: forkcheck check '${file}' --vm `)
 
       yield* fs.writeFileString(file, "my edits")
       yield* fs.writeFileString(agents, "existing instructions\n")

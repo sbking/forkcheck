@@ -3,7 +3,7 @@ import { Context, Effect, FileSystem, Layer, Path } from "effect"
 import { ModelFileError } from "../domain/errors/model-file-error.ts"
 import type { CheckOptionsInput, ReplayOptions } from "../domain/model.ts"
 import type { CheckResult } from "../domain/result.ts"
-import type { ForkScriptVm } from "../runtime/forkscript-vm.ts"
+import { ModelFactory } from "../runtime/model-factory.ts"
 import type { ModuleFile, ModuleRequest } from "../runtime/model-module.ts"
 import { TypeScriptStripper } from "../runtime/typescript-stripper.ts"
 import { UnsupportedImportError } from "../runtime/unsupported-import-error.ts"
@@ -84,27 +84,36 @@ export class ForkCheckEngine extends Context.Service<
     ) => Effect.Effect<CheckResult, CheckError | ModelFileError>
   }
 >()("forkcheck/ForkCheckEngine") {
-  static readonly layer: Layer.Layer<
-    ForkCheckEngine,
-    never,
-    TypeScriptStripper | ForkScriptVm | RustRunner | FileSystem.FileSystem | Path.Path
-  > = Layer.effect(
-    ForkCheckEngine,
-    Effect.gen(function* layer() {
-      const rust = yield* RustRunner
+  static readonly make = (execute: Parameters<typeof sourceCheckOperations>[0]) =>
+    Effect.gen(function* makeEngine() {
       const fs = yield* FileSystem.FileSystem
       const path = yield* Path.Path
       const stripper = yield* TypeScriptStripper
-      const checks = yield* sourceCheckOperations(rust.execute)
+      const checks = yield* sourceCheckOperations(execute)
 
       const compile = Effect.fnUntraced(function* compile(file: string) {
         const failure = (cause: Error) => new ModelFileError({ path: file, message: cause.message, cause })
         const entry = yield* fs.realPath(file).pipe(Effect.mapError(failure))
         const source = yield* fs.readFileString(entry).pipe(Effect.mapError(failure))
 
-        return yield* stripper.modelFactory(source, {
+        const factory = yield* stripper.modelFactory(source, {
           modules: { entry, resolve: moduleResolver(fs, path) },
           callSiteHook: modelCallSites,
+        })
+        const display = (name: string) => {
+          const relative = path.relative(path.resolve("."), name)
+          return relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)
+            ? name
+            : relative
+        }
+        return new ModelFactory({
+          ...factory,
+          ...(factory.modules
+            ? { modules: factory.modules.map((module) => ({ ...module, file: display(module.file) })) }
+            : {}),
+          ...(factory.entryLocation?.file
+            ? { entryLocation: { ...factory.entryLocation, file: display(factory.entryLocation.file) } }
+            : {}),
         })
       })
 
@@ -125,5 +134,9 @@ export class ForkCheckEngine extends Context.Service<
 
       return ForkCheckEngine.of({ ...checks, checkFile, replayFile })
     })
+
+  static readonly layer = Layer.effect(
+    ForkCheckEngine,
+    RustRunner.use((runner) => ForkCheckEngine.make(runner.execute))
   )
 }

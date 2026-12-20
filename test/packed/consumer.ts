@@ -22,7 +22,7 @@ export function model(check: CheckAPI) {
   check.join()
   const asyncOptions: ExploreAsyncOptions = { microtaskOrder: "fifo" }
   check.exploreAsync(
-    async () => 1,
+    async () => check.io("reply", () => 1),
     (n) => (n === 1 ? null : "wrong value"),
     asyncOptions
   )

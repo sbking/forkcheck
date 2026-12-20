@@ -1,6 +1,7 @@
 import { NodeServices } from "@effect/platform-node"
 import { assert, layer } from "@effect/vitest"
-import { ConfigProvider, Effect, FileSystem, Layer, Path, Result, Schema } from "effect"
+import { ConfigProvider, Effect, FileSystem, Layer, Path, Result, Schema, Stream } from "effect"
+import { ChildProcessSpawner } from "effect/process"
 
 import { RustRunnerError } from "../src/domain/errors/rust-runner-error.ts"
 import { VmBudgetExceededError } from "../src/runtime/vm-budget-exceeded-error.ts"
@@ -158,6 +159,22 @@ layer(NodeServices.layer)("Rust runner process boundary", (it) => {
       assert.strictEqual(error.reason, "SpawnFailed")
       assert.nestedPropertyVal(error, "cause.reason.method", "spawn")
       assert.nestedPropertyVal(error, "cause.cause.code", "ENOENT")
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("distinguishes a failed stream after launch from a failed spawn", () =>
+    Effect.gen(function* transportFailure() {
+      const fs = yield* FileSystem.FileSystem
+      const file = yield* executable("exit 0")
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+      const cause = yield* Effect.flip(fs.readFile(file + ".missing"))
+      const broken = ChildProcessSpawner.make((command) =>
+        Effect.map(spawner.spawn(command), (handle) => ({ ...handle, stdout: Stream.fail(cause) }))
+      )
+      const error = yield* failureOf(file).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, broken))
+      assert.instanceOf(error, RustRunnerError)
+      assert.strictEqual(error.reason, "TransportFailed")
+      assert.strictEqual(error.cause, cause)
     }).pipe(Effect.scoped)
   )
 

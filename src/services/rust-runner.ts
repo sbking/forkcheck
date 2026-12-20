@@ -176,12 +176,21 @@ export class RustRunner extends Context.Service<
       const binary = yield* resolveBinary
 
       const run = Effect.fnUntraced(function* run(payload: string, options: RustExecuteOptions) {
-        const handle = yield* spawner.spawn(
-          ChildProcess.make(binary, [], {
-            stdin: { stream: Stream.encodeText(Stream.make(payload)) },
-            forceKillAfter: "1 second",
-          })
-        )
+        const handle = yield* spawner
+          .spawn(
+            ChildProcess.make(binary, [], {
+              stdin: { stream: Stream.encodeText(Stream.make(payload)) },
+              forceKillAfter: "1 second",
+            })
+          )
+          .pipe(
+            Effect.mapError((cause) =>
+              Match.value(cause.reason).pipe(
+                Match.tag("PermissionDenied", () => unreadableBinary(binary, cause)),
+                Match.orElse(() => new RustRunnerError({ reason: "SpawnFailed", message: cause.message, cause }))
+              )
+            )
+          )
 
         return yield* Effect.all(
           {
@@ -209,12 +218,7 @@ export class RustRunner extends Context.Service<
 
         const output = yield* run(payload, options).pipe(
           Effect.catchTag("PlatformError", (cause) =>
-            Effect.fail(
-              Match.value(cause.reason).pipe(
-                Match.tag("PermissionDenied", () => unreadableBinary(binary, cause)),
-                Match.orElse(() => new RustRunnerError({ reason: "SpawnFailed", message: cause.message, cause }))
-              )
-            )
+            Effect.fail(new RustRunnerError({ reason: "TransportFailed", message: cause.message, cause }))
           ),
           Effect.timeoutOrElse({
             duration: Duration.sum(timeout, HANG_GRACE),

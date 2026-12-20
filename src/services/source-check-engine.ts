@@ -122,14 +122,32 @@ export const mapJobLocations = (trace: readonly GuestTraceEvent[], factory: Mode
         }
   )
 
-const toGuestError = (failure: VmError | RustRunnerError, factory: ModelFactory) =>
+const toGuestError = (
+  failure: VmError | RustRunnerError,
+  factory: ModelFactory,
+  vm: "rust" | "ts",
+  timeoutMs: number,
+  maxLiveObjects?: number
+) =>
   Match.valueTags(failure, {
-    VmBudgetExceededError: (budgetExceeded) => budgetExceeded,
+    VmBudgetExceededError: ({ budget, message }) =>
+      new VmBudgetExceededError({
+        vm,
+        budget,
+        message: budget === "time" ? `timeoutMs=${timeoutMs} (raise with --timeout-ms). ${message}` : message,
+      }),
     RustRunnerError: (runnerFailure) => runnerFailure,
     VmExecutionError: ({ kind, location, message }) => {
+      if (kind === "ObjectLimitExceeded") {
+        return new VmBudgetExceededError({
+          vm,
+          budget: "objects",
+          message: `ObjectLimitExceeded: maxLiveObjects=${maxLiveObjects ?? rustObjectLimit} (raise with --max-live-objects or reduce the modeled workload).`,
+        })
+      }
       const fields = Option.match(modelLocationOf(location, factory, message), {
-        onNone: () => ({ kind, message }),
-        onSome: (modelLocation) => ({ kind, message, modelLocation }),
+        onNone: () => ({ kind, message, vm }),
+        onSome: (modelLocation) => ({ kind, message, modelLocation, vm }),
       })
 
       return compileKinds.has(kind) ? new GuestCompileError(fields) : new GuestExecutionError(fields)
@@ -142,6 +160,9 @@ const explorationResult = (
   elapsedMs: number,
   allowVacuous = false
 ) => ({
+  ...(report.microtaskOrder
+    ? { microtaskOrder: report.microtaskOrder, deterministicFifoRegions: report.deterministicFifoRegions ?? 0 }
+    : {}),
   status: statusOf(counterexamples.length, report, allowVacuous),
   bounds: report.bounds ?? [],
   truncated: report.reasons.length > 0,
@@ -201,51 +222,33 @@ export const sourceCheckOperations = (
       schema: Schema.Decoder<A>,
       { vm, timeoutMs, maxLiveObjects, nowMs, seed }: VmSettings & { vm: VmKind; timeoutMs: number }
     ) => {
-      // Bind Math inside the search handler, without adding lines to the source map.
-      const load = /\bMath\b/u.test(factory.source)
-        ? `() => (Math => (${factory.source})())(modelMath())`
-        : factory.source
-      const program = `${searchGuestSource}\nreturn ${operation}(${JSON.stringify(config)}, ${load})`
+      const program = `${searchGuestSource}\nreturn ${operation}(${JSON.stringify(config)}, ${factory.source})`
       const settings = { timeout: Duration.millis(timeoutMs), maxLiveObjects, nowMs, seed }
-      const ts = tsVm.execute(program, settings)
-      const rust = () => executeRust(program, { ...settings, maxLiveObjects: maxLiveObjects ?? rustObjectLimit })
-      const run: Effect.Effect<unknown, VmError | RustRunnerError> =
-        vm === "ts"
-          ? ts
-          : vm === "rust"
-            ? rust()
-            : rust().pipe(
-                Effect.catchTag("RustRunnerError", (error): Effect.Effect<unknown, VmError | RustRunnerError> =>
-                  error.reason === "MissingBinary" ||
-                  error.reason === "Unavailable" ||
-                  error.reason === "UnreadableBinary" ||
-                  error.reason === "SpawnFailed"
-                    ? ts
-                    : Effect.fail(error)
-                )
-              )
-
-      return run.pipe(
-        Effect.mapError((failure) => {
-          if (failure._tag === "VmBudgetExceededError" && failure.budget === "time") {
-            return new VmBudgetExceededError({
-              budget: "time",
-              message: `timeoutMs=${timeoutMs} (raise with --timeout-ms). ${failure.message}`,
-            })
-          }
-          if (failure._tag === "VmExecutionError" && failure.kind === "ObjectLimitExceeded") {
-            return new VmBudgetExceededError({
-              budget: "objects",
-              message: `ObjectLimitExceeded: maxLiveObjects=${maxLiveObjects ?? rustObjectLimit} (raise with --max-live-objects or use --strategy dfs). ${failure.message}`,
-            })
-          }
-          return toGuestError(failure, factory)
-        }),
-        Effect.flatMap(Schema.decodeUnknownEffect(schema)),
-        Effect.catchTag("SchemaError", (invalid) =>
-          Effect.fail(new GuestProtocolError({ operation, message: invalid.message }))
-        ),
-        Effect.withSpan(`SourceCheckEngine.guest.${operation}`, { attributes: { vm } })
+      const execute = (selected: "rust" | "ts") => {
+        const run =
+          selected === "ts"
+            ? tsVm.execute(program, settings)
+            : executeRust(program, { ...settings, maxLiveObjects: maxLiveObjects ?? rustObjectLimit })
+        return run.pipe(
+          Effect.mapError((failure) => toGuestError(failure, factory, selected, timeoutMs, maxLiveObjects)),
+          Effect.flatMap(Schema.decodeUnknownEffect(schema)),
+          Effect.map((value) => ({ value, vm: selected })),
+          Effect.catchTag("SchemaError", (invalid) =>
+            Effect.fail(new GuestProtocolError({ operation, message: invalid.message, vm: selected }))
+          ),
+          Effect.withSpan(`SourceCheckEngine.guest.${operation}`, { attributes: { vm: selected } })
+        )
+      }
+      if (vm !== "auto") return execute(vm)
+      return execute("rust").pipe(
+        Effect.catchTag("RustRunnerError", (error): ReturnType<typeof execute> =>
+          error.reason === "MissingBinary" ||
+          error.reason === "Unavailable" ||
+          error.reason === "UnreadableBinary" ||
+          error.reason === "SpawnFailed"
+            ? execute("ts")
+            : Effect.fail(error)
+        )
       )
     }
 
@@ -260,6 +263,7 @@ export const sourceCheckOperations = (
 
       const config: ExploreConfig = {
         strategy: options.strategy,
+        microtaskOrder: options.microtaskOrder,
         maxBranches: options.maxBranches,
         maxDepth: options.maxDepth,
         maxCounterexamples: options.maxCounterexamples,
@@ -270,7 +274,7 @@ export const sourceCheckOperations = (
         ...overrides,
       }
 
-      const report = yield* runGuest("explore", config, factory, GuestExploreReport, options)
+      const { value: report, vm } = yield* runGuest("explore", config, factory, GuestExploreReport, options)
 
       const counterexamples = yield* pipe(
         report.counterexamples,
@@ -294,7 +298,7 @@ export const sourceCheckOperations = (
               )
             )
 
-      return { report, counterexamples, tree }
+      return { report, counterexamples, tree, vm }
     })
 
     const checkSource = Effect.fn("SourceCheckEngine.checkSource")(function* checkSource(
@@ -303,7 +307,7 @@ export const sourceCheckOperations = (
     ) {
       const {
         elapsedMs,
-        value: { counterexamples, report, tree },
+        value: { counterexamples, report, tree, vm },
       } = yield* withElapsedMs(
         Effect.flatMap(decodeOptions(CheckOptions, input), (options) =>
           explore(source, options, { replayDecisions: null, prefix: [] })
@@ -311,6 +315,7 @@ export const sourceCheckOperations = (
       )
 
       const result = {
+        vm,
         ...explorationResult(report, counterexamples, elapsedMs, input.allowVacuous),
         actors: report.actors,
       }
@@ -325,7 +330,7 @@ export const sourceCheckOperations = (
     ) {
       const {
         elapsedMs,
-        value: { counterexamples, report },
+        value: { counterexamples, report, vm },
       } = yield* withElapsedMs(
         Effect.gen(function* replayDecisions() {
           const path = yield* decodePath(decisions)
@@ -340,7 +345,11 @@ export const sourceCheckOperations = (
         })
       )
 
-      return { ...explorationResult(report, counterexamples, elapsedMs), actors: report.actors } satisfies CheckResult
+      return {
+        vm,
+        ...explorationResult(report, counterexamples, elapsedMs),
+        actors: report.actors,
+      } satisfies CheckResult
     })
 
     const checkModelById = Effect.fn("SourceCheckEngine.checkModelById")(function* checkModelById(
@@ -367,11 +376,12 @@ export const sourceCheckOperations = (
           const path = yield* decodePath(branchPath)
           const factory = yield* stripper.modelFactory(source, { callSiteHook: modelCallSites })
           const config: InspectConfig = {
+            microtaskOrder: options.microtaskOrder,
             maxBranches: options.maxBranches,
             branchPath: [...path],
             maxDepth: options.maxDepth,
           }
-          const guest = yield* runGuest("inspectPath", config, factory, GuestSpineData, options)
+          const { value: guest } = yield* runGuest("inspectPath", config, factory, GuestSpineData, options)
 
           return {
             branchPath: path,
@@ -394,13 +404,20 @@ export const sourceCheckOperations = (
           const path = yield* decodePath(prefix)
           const factory = yield* stripper.modelFactory(source, { callSiteHook: modelCallSites })
           const config: ExpandConfig = {
+            microtaskOrder: options.microtaskOrder,
             maxBranches: options.maxBranches,
             prefix: [...path],
             maxNodes: options.maxNodes,
             maxDepth: options.maxDepth,
           }
 
-          const nodes = yield* runGuest("expandPrefix", config, factory, Schema.Array(ExpansionNode), options)
+          const { value: nodes } = yield* runGuest(
+            "expandPrefix",
+            config,
+            factory,
+            Schema.Array(ExpansionNode),
+            options
+          )
 
           return { prefix: path, nodes }
         })
@@ -424,7 +441,7 @@ export const sourceCheckOperations = (
 
           const options = yield* decodeOptions(CheckOptions, {
             ...slice,
-            strategy: "iddfs",
+            strategy: "hybrid",
             maxStatNodes: 4096,
           })
 
