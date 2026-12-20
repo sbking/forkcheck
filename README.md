@@ -152,4 +152,4 @@ pnpm run test:rust
 
 `check` covers formatting, lint, typechecking, the build, and unit tests. After editing guest code, models, or the skill, run `pnpm run build:guest` and include the regenerated bundle. The packed test installs the tarball in a temporary consumer project. The Rust test builds the optional runner and compares both VMs.
 
-[MIT license](LICENSE)
+Built by [@sbkingio](https://x.com/sbkingio) · [MIT license](LICENSE)
