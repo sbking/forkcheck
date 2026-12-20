@@ -1,7 +1,7 @@
 import { Context, Effect, FileSystem, Layer, Path } from "effect"
 
 import { ModelFileError } from "../domain/errors/model-file-error.ts"
-import type { CheckOptionsInput, VmKind } from "../domain/model.ts"
+import type { CheckOptionsInput, ReplayOptions } from "../domain/model.ts"
 import type { CheckResult } from "../domain/result.ts"
 import type { ForkScriptVm } from "../runtime/forkscript-vm.ts"
 import type { ModuleFile, ModuleRequest } from "../runtime/model-module.ts"
@@ -80,7 +80,7 @@ export class ForkCheckEngine extends Context.Service<
     readonly replayFile: (
       path: string,
       decisions: readonly number[],
-      options?: { readonly vm?: VmKind }
+      options?: ReplayOptions
     ) => Effect.Effect<CheckResult, CheckError | ModelFileError>
   }
 >()("forkcheck/ForkCheckEngine") {
@@ -118,7 +118,7 @@ export class ForkCheckEngine extends Context.Service<
       const replayFile = Effect.fn("ForkCheckEngine.replayFile")(function* replayFile(
         file: string,
         decisions: readonly number[],
-        options?: { readonly vm?: VmKind }
+        options?: ReplayOptions
       ) {
         return yield* checks.replay(yield* compile(file), decisions, options)
       })

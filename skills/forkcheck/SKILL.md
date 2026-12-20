@@ -15,13 +15,16 @@ Use a small executable model to ask which ordering or fault breaks a specific sa
 4. Confirm that the buggy version fails for the intended reason. Copy the printed `Replay: forkcheck ... --replay ...` command, prefixing it with `npx` if the binary is only available through npm. Preserve the exact model and decision list. For async cases use `counterexamples[0].decisions`, which includes the microtask schedule. `branchPath` alone cannot replay it.
 5. Fix the implementation and update the model to match the fix. Rerun the full search without `--replay`. Require `PASS` with meaningful completed branches. Never weaken the assertion, hide an ordering with `assume`, or drop a fault to make the check pass. Keep the failing example as a regression test when practical. Report the invariant, failing schedule, assumptions, bounds, and final verdict.
 
-Exit codes are `0` for `PASS`, `1` for a counterexample, `2` for a truncated search, and `3` for an error. A truncated search is inconclusive. Simplify the state space or raise `--max-branches` and `--max-depth` deliberately. Check for vacuous results when all branches were pruned.
+Exit codes are `0` for `PASS`, `1` for a counterexample, `2` for `TRUNCATED` or `VACUOUS`, and `3` for an error. If every branch hits `check.assume(false)` or `check.prune()`, investigate the assumptions. Use `--allow-vacuous` only when zero completions are intentional.
+
+Choose `--strategy iddfs|dfs|bfs`. The default `iddfs` searches shallow layers first, then switches to depth first to bound memory. Use `bfs` for a shortest path or `dfs` for a narrow frontier. `--vm auto` prefers Rust and falls back to TypeScript. `--max-branches` also sets each `exploreAsync` budget unless you pass a per-call override. A truncated search is inconclusive. Read the reported limit before raising it.
 
 ## CheckAPI
 
 - `check.spawn(name, body, { daemon: true })` creates a synchronous actor. Omit the options for ordinary actors. Only use a daemon for a consumer that can legitimately remain blocked.
 - `check.yield(event?, detail?)` suspends the current actor. A plain object captures locals. `check.waitUntil(predicate)` blocks an actor until the predicate holds. `check.join()` runs actors before a final assertion. An ordinary actor still blocked at quiescence fails with a deadlock.
 - `check.choose(label, options)` forks over a nonempty list. `check.maybe(label)` tries false and true. `check.assume(condition)` discards impossible branches.
+- `check.stateKey(() => [phase, count])` merges equivalent states at choices, steps, actor turns, and completion. Include every value that can affect future behavior, especially hidden locals and loop positions. An incomplete key can hide bugs. Check a known failing case first. Use `check.dedup(key)` or `check.visited(key)` for manual checkpoints. Replay skips pruning by key.
 - `check.watch(() => ({ ... }))` snapshots shared state at steps and failures. `check.step(event)` records an event without yielding. `check.locals({ ... })` records actor-local values.
 - `check.assert(condition, message)` fails the current branch. `check.exploreAsync(asyncWork, verdict, { maxBranches })` explores Promise schedules. The verdict receives the returned value and schedule and returns `null` for success or a failure message.
 
@@ -78,6 +81,6 @@ Try moving the read and write into one atomic update after the await. Confirm th
 
 ## Scope
 
-The deterministic, confined VM runs pure JS and erasable TypeScript. File checks support static relative `.ts` and `.js` imports and directory indexes. Source strings and browser workers have no file resolver. Use plain objects instead of runtime enums and namespaces. There is no host I/O or external npm runtime loading. Promise exploration covers the modeled microtasks. Represent timers, network arrivals, and process failures explicitly.
+The deterministic, confined VM runs pure JS and erasable TypeScript. File checks support static relative `.ts` and `.js` imports and directory indexes. Source strings and browser workers have no file resolver. Ordinary enums and simple private instance fields are supported. Use plain objects for namespaces. There is no host I/O or external npm runtime loading. Promise exploration covers the modeled microtasks. Represent timers, network arrivals, and process failures explicitly.
 
 Search is bounded. A pass applies to the modeled actors, choices, scheduling points, and assumptions. It cannot prove unbounded liveness, fairness, or correctness of omitted production behavior.

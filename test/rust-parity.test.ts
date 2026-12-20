@@ -49,7 +49,7 @@ describe.runIf(rustAvailable)("TypeScript VM ↔ Rust VM parity", () => {
       Effect.gen(function* executionLocation() {
         const engine = yield* ForkCheckEngine
         const source = "export default function model(m) {\n  const state = null\n  return state.missing\n}"
-        const ts = yield* Effect.flip(engine.checkSource(source))
+        const ts = yield* Effect.flip(engine.checkSource(source, { vm: "ts" }))
         const rust = yield* Effect.flip(engine.checkSource(source, { vm: "rust" }))
         assert.instanceOf(ts, GuestExecutionError)
         assert.instanceOf(rust, GuestExecutionError)
@@ -76,7 +76,7 @@ describe.runIf(rustAvailable)("TypeScript VM ↔ Rust VM parity", () => {
             "}",
           ].join("\n")
         )
-        const ts = yield* engine.checkFile(model)
+        const ts = yield* engine.checkFile(model, { vm: "ts" })
         const rust = yield* engine.checkFile(model, { vm: "rust" })
         assert.deepStrictEqual(untimed(rust), untimed(ts))
         const [failure] = rust.counterexamples

@@ -7,7 +7,7 @@ import type { CliFailure } from "./cli-diagnostics.ts"
 import { initProject } from "./cli-init.ts"
 import { UnknownModelError } from "./domain/errors/unknown-model-error.ts"
 import { Variant } from "./domain/model.ts"
-import type { CheckOptionsInput, VmKind } from "./domain/model.ts"
+import type { CheckOptionsInput, ReplayOptions, VmKind } from "./domain/model.ts"
 import type { CheckResult, CheckStatus } from "./domain/result.ts"
 import { formatResult } from "./format-result.ts"
 import { agentGuide } from "./guest/search.guest.bundle.ts"
@@ -17,9 +17,9 @@ import { ForkCheckEngine } from "./services/fork-check-engine.ts"
 
 type Status = CheckStatus | "ERROR"
 
-const exitCodes: Record<Status, number> = { PASS: 0, COUNTEREXAMPLE: 1, TRUNCATED: 2, ERROR: 3 }
+const exitCodes: Record<Status, number> = { PASS: 0, COUNTEREXAMPLE: 1, TRUNCATED: 2, VACUOUS: 2, ERROR: 3 }
 
-const severity: readonly Status[] = ["ERROR", "COUNTEREXAMPLE", "TRUNCATED", "PASS"]
+const severity: readonly Status[] = ["ERROR", "COUNTEREXAMPLE", "TRUNCATED", "VACUOUS", "PASS"]
 
 class VerdictExit extends Data.TaggedError("VerdictExit")<{ readonly code: number }> {
   override readonly [Runtime.errorExitCode]: number = this.code
@@ -30,13 +30,21 @@ const exit = (status: Status) =>
   status === "PASS" ? Effect.void : Effect.fail(new VerdictExit({ code: exitCodes[status] }))
 
 const searchFlags = {
-  vm: Flag.Literals("vm", ["ts", "rust"]).pipe(
+  vm: Flag.Literals("vm", ["auto", "ts", "rust"]).pipe(
     Flag.withDescription("ForkScript VM to run the search on"),
-    Flag.withDefault("ts")
+    Flag.withDefault("auto")
   ),
-  strategy: Flag.Literals("strategy", ["bfs", "dfs"]).pipe(
-    Flag.withDescription("bfs finds a shortest counterexample; dfs follows the first branch down"),
-    Flag.withDefault("bfs")
+  strategy: Flag.Literals("strategy", ["iddfs", "bfs", "dfs"]).pipe(
+    Flag.withDescription(
+      "iddfs searches shallow layers then uses DFS. Use bfs for a shortest path or dfs for depth first."
+    ),
+    Flag.withDefault("iddfs")
+  ),
+  timeoutMs: Flag.Int("timeout-ms").pipe(Flag.withDescription("VM timeout in milliseconds"), Flag.optional),
+  maxLiveObjects: Flag.Int("max-live-objects").pipe(Flag.withDescription("Rust VM live-object limit"), Flag.optional),
+  allowVacuous: Flag.Boolean("allow-vacuous").pipe(
+    Flag.withDescription("Accept all-pruned searches"),
+    Flag.withDefault(false)
   ),
   maxBranches: Flag.Int("max-branches").pipe(Flag.withDescription("Branch budget"), Flag.optional),
   maxDepth: Flag.Int("max-depth").pipe(Flag.withDescription("Decision depth limit"), Flag.optional),
@@ -66,7 +74,10 @@ const searchFlags = {
 
 interface SearchFlags {
   readonly vm: VmKind
-  readonly strategy: "bfs" | "dfs"
+  readonly strategy: "iddfs" | "bfs" | "dfs"
+  readonly allowVacuous: boolean
+  readonly maxLiveObjects: Option.Option<number>
+  readonly timeoutMs: Option.Option<number>
   readonly maxBranches: Option.Option<number>
   readonly maxDepth: Option.Option<number>
   readonly maxCounterexamples: Option.Option<number>
@@ -76,10 +87,17 @@ interface SearchFlags {
   readonly replay: Option.Option<string>
 }
 
+const replayOptionsOf = (flags: SearchFlags): ReplayOptions => ({
+  vm: flags.vm,
+  ...(Option.isSome(flags.timeoutMs) ? { timeoutMs: flags.timeoutMs.value } : {}),
+  ...(Option.isSome(flags.maxLiveObjects) ? { maxLiveObjects: flags.maxLiveObjects.value } : {}),
+})
+
 const checkOptionsOf = (flags: SearchFlags): CheckOptionsInput => {
   const chosen: CheckOptionsInput = {
-    vm: flags.vm,
+    ...replayOptionsOf(flags),
     strategy: flags.strategy,
+    allowVacuous: flags.allowVacuous,
     findAll: flags.all,
     recordTree: flags.recordTree,
   }
@@ -110,7 +128,7 @@ interface CheckTarget {
 }
 
 const report = Effect.fnUntraced(function* report(flags: SearchFlags, targets: readonly CheckTarget[]) {
-  const counts: Record<Status, number> = { PASS: 0, COUNTEREXAMPLE: 0, TRUNCATED: 0, ERROR: 0 }
+  const counts: Record<Status, number> = { PASS: 0, COUNTEREXAMPLE: 0, TRUNCATED: 0, VACUOUS: 0, ERROR: 0 }
   const multiple = targets.length > 1
 
   const runTarget = Effect.fnUntraced(function* runTarget(target: CheckTarget) {
@@ -132,7 +150,7 @@ const report = Effect.fnUntraced(function* report(flags: SearchFlags, targets: r
     counts[result.status] += 1
 
     if (!flags.json) {
-      const vm = flags.vm === "rust" ? " --vm rust" : ""
+      const vm = flags.vm === "auto" ? "" : ` --vm ${flags.vm}`
 
       const formatted = formatResult(
         result,
@@ -157,7 +175,7 @@ const report = Effect.fnUntraced(function* report(flags: SearchFlags, targets: r
     yield* Console.log(JSON.stringify(output, null, 2))
   } else if (multiple) {
     yield* Console.log(
-      `\n${targets.length} files · ${counts.PASS} passed · ${counts.COUNTEREXAMPLE} with counterexamples · ${counts.TRUNCATED} truncated · ${counts.ERROR} errors`
+      `\n${targets.length} files · ${counts.PASS} passed · ${counts.COUNTEREXAMPLE} with counterexamples · ${counts.TRUNCATED} truncated${counts.VACUOUS ? ` · ${counts.VACUOUS} vacuous` : ""} · ${counts.ERROR} errors`
     )
   }
 
@@ -178,7 +196,7 @@ const check = Command.make(
       command: `check ${quoteShellArg(file)}`,
       run: Option.match(flags.replay, {
         onNone: () => engine.checkFile(file, checkOptionsOf(flags)),
-        onSome: (text) => engine.replayFile(file, replayDecisionsOf(text), { vm: flags.vm }),
+        onSome: (text) => engine.replayFile(file, replayDecisionsOf(text), replayOptionsOf(flags)),
       }),
     }))
 
@@ -211,7 +229,7 @@ const scenario = Command.make(
 
     const run = Option.match(flags.replay, {
       onNone: () => engine.checkSource(source, checkOptionsOf(flags)),
-      onSome: (text) => engine.replay(source, replayDecisionsOf(text), { vm: flags.vm }),
+      onSome: (text) => engine.replay(source, replayDecisionsOf(text), replayOptionsOf(flags)),
     })
 
     return yield* report(flags, [

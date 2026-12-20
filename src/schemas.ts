@@ -28,7 +28,7 @@ export {
   VmKind,
 } from "./domain/model.ts"
 
-export type { CheckOptionsInput, SliceOptionsInput } from "./domain/model.ts"
+export type { CheckOptionsInput, ReplayOptions, SliceOptionsInput } from "./domain/model.ts"
 
 export {
   CheckMetrics,

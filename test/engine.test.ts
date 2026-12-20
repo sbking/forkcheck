@@ -162,7 +162,7 @@ layer(ForkCheckNodeLayer)("ForkCheckEngine", (engineIt) => {
       `)
       )
 
-      assert.deepStrictEqual(cut.reasons, ["maxBranches"])
+      assert.deepStrictEqual(cut.reasons, ["maxAsyncBranches"])
     })
   )
 

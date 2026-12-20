@@ -1,11 +1,11 @@
 import { Effect } from "effect"
 
-import type { CheckOptionsInput, VmKind } from "./domain/model.ts"
+import type { CheckOptionsInput, ReplayOptions } from "./domain/model.ts"
 import type { CheckResult } from "./domain/result.ts"
 import { ForkCheckNodeLayer } from "./node.ts"
 import { ForkCheckEngine } from "./services/fork-check-engine.ts"
 
-export type { CheckOptionsInput, Scenario, ScenarioVariant, Variant, VmKind } from "./domain/model.ts"
+export type { CheckOptionsInput, ReplayOptions, Scenario, ScenarioVariant, Variant, VmKind } from "./domain/model.ts"
 
 export type { CheckResult, CheckStatus } from "./domain/result.ts"
 
@@ -25,20 +25,12 @@ export const checkFile = (path: string, options?: CheckOptionsInput): Promise<Ch
     ForkCheckEngine.use((engine) => engine.checkFile(path, options)).pipe(Effect.provide(ForkCheckNodeLayer))
   )
 
-export const replay = (
-  source: string,
-  decisions: readonly number[],
-  options?: { readonly vm?: VmKind }
-): Promise<CheckResult> =>
+export const replay = (source: string, decisions: readonly number[], options?: ReplayOptions): Promise<CheckResult> =>
   Effect.runPromise(
     ForkCheckEngine.use((engine) => engine.replay(source, decisions, options)).pipe(Effect.provide(ForkCheckNodeLayer))
   )
 
-export const replayFile = (
-  path: string,
-  decisions: readonly number[],
-  options?: { readonly vm?: VmKind }
-): Promise<CheckResult> =>
+export const replayFile = (path: string, decisions: readonly number[], options?: ReplayOptions): Promise<CheckResult> =>
   Effect.runPromise(
     ForkCheckEngine.use((engine) => engine.replayFile(path, decisions, options)).pipe(
       Effect.provide(ForkCheckNodeLayer)

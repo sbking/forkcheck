@@ -15,7 +15,7 @@ export interface BranchRequest {
   readonly replayCursor: number
   readonly depth: number
   readonly parentNodeId: number
-  readonly ancestors: Array<number>
+  readonly statId: number
   readonly path: Array<number>
 }
 
@@ -44,11 +44,12 @@ export type Step = {
   snapshot?: Snapshot
 } & Located
 
+export type AsyncLocation = { line: number; column: number }
 export type TraceEvent =
   | Step
   | ({ kind: "choice"; label: string; index: number; value: string; optionsCount: number } & Located)
   | ({ kind: "schedule"; actor: string; actorId: number; index: number; readyActors: Array<string> } & Located)
-  | ({ kind: "async"; schedule: Array<number>; value: string } & Located)
+  | ({ kind: "async"; schedule: Array<number>; value: string; jobLocations?: Array<AsyncLocation | null> } & Located)
   | ({ kind: "assert"; message: string; snapshot?: Snapshot } & Located)
 
 export interface ForkOption {
@@ -92,7 +93,9 @@ export interface SessionHooks {
   readonly forked?: (kind: ForkKind, edgeLabel: string, label: string, session: Session) => void
   /** In replay, the async schedule to drive `exploreAsync` with instead of exploring every interleaving. */
   readonly replayAsync?: (session: Session) => Array<number> | null
-  readonly asyncTruncated?: () => void
+  readonly maxBranches: number
+  readonly asyncTruncated?: (limit: number, overridden: boolean) => void
+  readonly visit?: (key: string, session: Session) => void
   /**
    * `exploreAsync`'s microtask scheduler captured `captured` continuations (one per schedule point it reached), resumed
    * `resumed` of them, and forked `worlds` copy-on-write worlds (resumes at schedule points with more than one ready
@@ -123,6 +126,7 @@ export interface ActorFrame {
   readonly actor: string
   /** 1-based model line of the actor's latest instrumented call (its spawn line before it starts); 0 unknown. */
   line: number
+  site: number
   status: FrameStatus
   /** JSON text of the `EncodedTree` of the actor's latest `locals(...)` or plain-object `yield` detail. */
   locals: string | null
@@ -130,7 +134,7 @@ export interface ActorFrame {
 
 /** The model API as the kernel builds it: `CheckAPI` plus the call-site line hook the model compiler injects. */
 export type GuestAPI = CheckAPI & {
-  __at(line: number): GuestAPI
+  __at(line: number, site?: number): GuestAPI
 }
 
 export interface GuestFiber {
@@ -146,13 +150,11 @@ export interface QueuedBranch {
   readonly continuation: Continuation<number, void>
   readonly optionCount: number
   readonly kind: ForkKind
-  readonly ancestors: Array<number>
-  readonly parentNodeId: number
-  readonly path: Array<number>
+  readonly statId: number
 }
 
 export interface ExploreConfig {
-  readonly strategy: "bfs" | "dfs"
+  readonly strategy: "iddfs" | "bfs" | "dfs"
   readonly maxBranches: number
   readonly maxDepth: number
   readonly maxCounterexamples: number
@@ -167,11 +169,13 @@ export interface ExploreConfig {
 }
 
 export interface InspectConfig {
+  readonly maxBranches: number
   readonly branchPath: Array<number>
   readonly maxDepth: number
 }
 
 export interface ExpandConfig {
+  readonly maxBranches: number
   readonly prefix: Array<number>
   readonly maxNodes: number
   readonly maxDepth: number

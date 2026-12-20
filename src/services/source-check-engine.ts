@@ -8,16 +8,10 @@ import { GuestProtocolError } from "../domain/errors/guest-protocol-error.ts"
 import { RustRunnerError } from "../domain/errors/rust-runner-error.ts"
 import { UnknownModelError } from "../domain/errors/unknown-model-error.ts"
 import { BranchPath, CheckOptions, SliceOptions } from "../domain/model.ts"
-import type { CheckOptionsInput, SliceOptionsInput, Variant, VmKind } from "../domain/model.ts"
+import type { CheckOptionsInput, ReplayOptions, SliceOptionsInput, Variant, VmKind } from "../domain/model.ts"
 import { GuestExploreReport } from "../domain/result.ts"
-import type {
-  CheckResult,
-  CheckStatus,
-  PathInspection,
-  PrefixExpansion,
-  ProbeResult,
-  TruncationReason,
-} from "../domain/result.ts"
+import type { CheckResult, CheckStatus, PathInspection, PrefixExpansion, ProbeResult } from "../domain/result.ts"
+import type { GuestTraceEvent } from "../domain/trace.ts"
 import { ExpansionNode, GuestSpineData } from "../domain/trace.ts"
 import { searchGuestSource } from "../guest/search.guest.bundle.ts"
 import type { ExpandConfig, ExploreConfig, GuestOperation, InspectConfig } from "../guest/search.guest.ts"
@@ -28,7 +22,7 @@ import type { ModelFactory } from "../runtime/model-factory.ts"
 import type { SourceLocation } from "../runtime/source-location.ts"
 import { TypeScriptStripper } from "../runtime/typescript-stripper.ts"
 import type { CallSiteHook } from "../runtime/typescript-stripper.ts"
-import type { VmBudgetExceededError } from "../runtime/vm-budget-exceeded-error.ts"
+import { VmBudgetExceededError } from "../runtime/vm-budget-exceeded-error.ts"
 
 export type CheckError =
   | CheckConfigError
@@ -43,6 +37,7 @@ const guestLineCount = searchGuestSource.split("\n").length
 
 export const modelCallSites: CallSiteHook = {
   hook: "__at",
+  includeSite: true,
   methods: [
     "spawn",
     "join",
@@ -76,12 +71,14 @@ const decodePath = (input: readonly number[]) =>
     Effect.mapError((invalid) => new CheckConfigError({ message: `Invalid branch path: ${invalid.message}` }))
   )
 
-const statusOf = (counterexamples: number, reasons: readonly TruncationReason[]): CheckStatus => {
+const statusOf = (counterexamples: number, report: GuestExploreReport, allowVacuous: boolean): CheckStatus => {
   if (counterexamples > 0) {
     return "COUNTEREXAMPLE"
   }
 
-  return reasons.length > 0 ? "TRUNCATED" : "PASS"
+  if (report.reasons.length > 0) return "TRUNCATED"
+  if (!allowVacuous && report.metrics.completed === 0 && report.metrics.assumptionsPruned > 0) return "VACUOUS"
+  return "PASS"
 }
 
 const programFrame = /<program>:(?<line>\d+):(?<column>\d+)/gu
@@ -109,6 +106,20 @@ const modelLocationOf = (location: SourceLocation | undefined, factory: ModelFac
   return Option.fromUndefinedOr(factory.entryLocation)
 }
 
+export const mapJobLocations = (trace: readonly GuestTraceEvent[], factory: ModelFactory) =>
+  trace.map((event) =>
+    event.kind !== "async" || event.jobLocations === undefined
+      ? event
+      : {
+          ...event,
+          jobLocations: event.jobLocations.map((job) =>
+            job === null
+              ? null
+              : (factory.originalLocation(job.line - guestLineCount, Math.max(0, job.column - 1)) ?? null)
+          ),
+        }
+  )
+
 const toGuestError = (failure: VmError | RustRunnerError, factory: ModelFactory) =>
   Match.valueTags(failure, {
     VmBudgetExceededError: (budgetExceeded) => budgetExceeded,
@@ -126,9 +137,11 @@ const toGuestError = (failure: VmError | RustRunnerError, factory: ModelFactory)
 const explorationResult = (
   report: GuestExploreReport,
   counterexamples: CheckResult["counterexamples"],
-  elapsedMs: number
+  elapsedMs: number,
+  allowVacuous = false
 ) => ({
-  status: statusOf(counterexamples.length, report.reasons),
+  status: statusOf(counterexamples.length, report, allowVacuous),
+  bounds: report.bounds ?? [],
   truncated: report.reasons.length > 0,
   reasons: report.reasons,
   metrics: { ...report.metrics, elapsedMs },
@@ -148,7 +161,7 @@ export interface SourceChecks<Source = string> {
   readonly replay: (
     source: Source,
     decisions: readonly number[],
-    options?: { readonly vm?: VmKind }
+    options?: ReplayOptions
   ) => Effect.Effect<CheckResult, CheckError>
   readonly inspectPath: (
     source: string,
@@ -169,7 +182,7 @@ export interface SourceChecks<Source = string> {
 
 type ExecuteRust = (
   program: string,
-  options: { readonly timeout: Duration.Duration }
+  options: { readonly timeout: Duration.Duration; readonly maxLiveObjects?: number | undefined }
 ) => Effect.Effect<unknown, VmError | RustRunnerError>
 
 export const sourceCheckOperations = (
@@ -185,14 +198,51 @@ export const sourceCheckOperations = (
       factory: ModelFactory,
       schema: Schema.Decoder<A>,
       vm: VmKind,
-      timeoutMs: number
+      timeoutMs: number,
+      maxLiveObjects?: number
     ) => {
       const program = `${searchGuestSource}\nreturn ${operation}(${JSON.stringify(config)}, ${factory.source})`
       const timeout = Duration.millis(timeoutMs)
-      const run = vm === "rust" ? executeRust(program, { timeout }) : tsVm.execute(program, { timeout })
+      const ts: Effect.Effect<unknown, VmError | CheckConfigError> =
+        maxLiveObjects === undefined
+          ? tsVm.execute(program, { timeout })
+          : Effect.fail(new CheckConfigError({ message: "maxLiveObjects (--max-live-objects) requires --vm rust" }))
+      const rust = () => executeRust(program, { timeout, maxLiveObjects })
+      const run: Effect.Effect<unknown, VmError | CheckConfigError | RustRunnerError> =
+        vm === "ts"
+          ? ts
+          : vm === "rust"
+            ? rust()
+            : rust().pipe(
+                Effect.catchTag(
+                  "RustRunnerError",
+                  (error): Effect.Effect<unknown, VmError | CheckConfigError | RustRunnerError> =>
+                    error.reason === "MissingBinary" ||
+                    error.reason === "Unavailable" ||
+                    error.reason === "UnreadableBinary" ||
+                    error.reason === "SpawnFailed"
+                      ? ts
+                      : Effect.fail(error)
+                )
+              )
 
       return run.pipe(
-        Effect.mapError((failure) => toGuestError(failure, factory)),
+        Effect.mapError((failure) => {
+          if (failure._tag === "CheckConfigError") return failure
+          if (failure._tag === "VmBudgetExceededError" && failure.budget === "time") {
+            return new VmBudgetExceededError({
+              budget: "time",
+              message: `timeoutMs=${timeoutMs} (raise with --timeout-ms). ${failure.message}`,
+            })
+          }
+          if (failure._tag === "VmExecutionError" && failure.kind === "ObjectLimitExceeded") {
+            return new VmBudgetExceededError({
+              budget: "objects",
+              message: `maxLiveObjects=${maxLiveObjects ?? 2_000_000} (raise with --max-live-objects or use --strategy dfs). ${failure.message}`,
+            })
+          }
+          return toGuestError(failure, factory)
+        }),
         Effect.flatMap(Schema.decodeUnknownEffect(schema)),
         Effect.catchTag("SchemaError", (invalid) =>
           Effect.fail(new GuestProtocolError({ operation, message: invalid.message }))
@@ -222,11 +272,21 @@ export const sourceCheckOperations = (
         ...overrides,
       }
 
-      const report = yield* runGuest("explore", config, factory, GuestExploreReport, options.vm, options.timeoutMs)
+      const report = yield* runGuest(
+        "explore",
+        config,
+        factory,
+        GuestExploreReport,
+        options.vm,
+        options.timeoutMs,
+        options.maxLiveObjects
+      )
 
       const counterexamples = yield* pipe(
         report.counterexamples,
-        Effect.forEach((failure) => annotateCounterexample(failure, "explore"))
+        Effect.forEach((failure) =>
+          annotateCounterexample({ ...failure, trace: mapJobLocations(failure.trace, factory) }, "explore")
+        )
       )
 
       const tree =
@@ -237,7 +297,10 @@ export const sourceCheckOperations = (
               Effect.forEach(({ trace, ...node }) =>
                 trace === undefined
                   ? Effect.succeed(node)
-                  : Effect.map(annotateTrace(trace, "explore"), (annotated) => ({ ...node, trace: annotated }))
+                  : Effect.map(annotateTrace(mapJobLocations(trace, factory), "explore"), (annotated) => ({
+                      ...node,
+                      trace: annotated,
+                    }))
               )
             )
 
@@ -257,7 +320,10 @@ export const sourceCheckOperations = (
         )
       )
 
-      const result = { ...explorationResult(report, counterexamples, elapsedMs), actors: report.actors }
+      const result = {
+        ...explorationResult(report, counterexamples, elapsedMs, input.allowVacuous),
+        actors: report.actors,
+      }
 
       return tree === undefined ? result : ({ ...result, tree } satisfies CheckResult)
     })
@@ -265,7 +331,7 @@ export const sourceCheckOperations = (
     const replay = Effect.fn("SourceCheckEngine.replay")(function* replay(
       source: string | ModelFactory,
       decisions: readonly number[],
-      replayOptions: { readonly vm?: VmKind } = {}
+      replayOptions: ReplayOptions = {}
     ) {
       const {
         elapsedMs,
@@ -310,10 +376,17 @@ export const sourceCheckOperations = (
           const options = yield* decodeOptions(SliceOptions, input)
           const path = yield* decodePath(branchPath)
           const factory = yield* stripper.modelFactory(source, { callSiteHook: modelCallSites })
-          const config: InspectConfig = { branchPath: [...path], maxDepth: options.maxDepth }
+          const config: InspectConfig = {
+            maxBranches: options.maxBranches,
+            branchPath: [...path],
+            maxDepth: options.maxDepth,
+          }
           const guest = yield* runGuest("inspectPath", config, factory, GuestSpineData, options.vm, options.timeoutMs)
 
-          return { branchPath: path, data: yield* annotateSpine(guest) }
+          return {
+            branchPath: path,
+            data: yield* annotateSpine({ ...guest, trace: mapJobLocations(guest.trace, factory) }),
+          }
         })
       )
 
@@ -330,7 +403,12 @@ export const sourceCheckOperations = (
           const options = yield* decodeOptions(SliceOptions, input)
           const path = yield* decodePath(prefix)
           const factory = yield* stripper.modelFactory(source, { callSiteHook: modelCallSites })
-          const config: ExpandConfig = { prefix: [...path], maxNodes: options.maxNodes, maxDepth: options.maxDepth }
+          const config: ExpandConfig = {
+            maxBranches: options.maxBranches,
+            prefix: [...path],
+            maxNodes: options.maxNodes,
+            maxDepth: options.maxDepth,
+          }
 
           const nodes = yield* runGuest(
             "expandPrefix",
@@ -363,7 +441,7 @@ export const sourceCheckOperations = (
 
           const options = yield* decodeOptions(CheckOptions, {
             vm: slice.vm,
-            strategy: "bfs",
+            strategy: "iddfs",
             maxBranches: slice.maxBranches,
             maxDepth: slice.maxDepth,
             maxStatNodes: 4096,

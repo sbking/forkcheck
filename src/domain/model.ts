@@ -33,12 +33,12 @@ export const BranchPath = Schema.Array(DecisionIndex)
 export type BranchPath = typeof BranchPath.Type
 
 // oxlint-disable-next-line eslint/no-redeclare -- an Effect schema and the type it decodes to share one public name
-export const Strategy = Schema.Literals(["bfs", "dfs"])
+export const Strategy = Schema.Literals(["iddfs", "bfs", "dfs"])
 
 export type Strategy = typeof Strategy.Type
 
 // oxlint-disable-next-line eslint/no-redeclare -- an Effect schema and the type it decodes to share one public name
-export const VmKind = Schema.Literals(["ts", "rust"])
+export const VmKind = Schema.Literals(["auto", "ts", "rust"])
 
 export type VmKind = typeof VmKind.Type
 
@@ -49,11 +49,13 @@ export type Variant = typeof Variant.Type
 
 // oxlint-disable-next-line eslint/no-redeclare -- an Effect schema and the type it decodes to share one public name
 export const CheckOptions = Schema.Struct({
-  vm: VmKind.pipe(Schema.withDecodingDefaultKey(Effect.succeed("ts" as const))),
-  strategy: Strategy.pipe(Schema.withDecodingDefaultKey(Effect.succeed("bfs" as const))),
+  vm: VmKind.pipe(Schema.withDecodingDefaultKey(Effect.succeed("auto" as const))),
+  strategy: Strategy.pipe(Schema.withDecodingDefaultKey(Effect.succeed("iddfs" as const))),
   maxBranches: BranchBudget.pipe(Schema.withDecodingDefaultKey(Effect.succeed(4096))),
   maxDepth: DepthLimit.pipe(Schema.withDecodingDefaultKey(Effect.succeed(48))),
   maxCounterexamples: PositiveInt.pipe(Schema.withDecodingDefaultKey(Effect.succeed(10))),
+  allowVacuous: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
+  maxLiveObjects: Schema.optionalKey(PositiveInt.check(Schema.isLessThanOrEqualTo(4_294_901_759))),
   findAll: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   recordTree: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   maxTreeNodes: PositiveInt.pipe(Schema.withDecodingDefaultKey(Effect.succeed(240))),
@@ -65,9 +67,11 @@ export type CheckOptions = typeof CheckOptions.Type
 
 export type CheckOptionsInput = typeof CheckOptions.Encoded
 
+export type ReplayOptions = Pick<CheckOptionsInput, "vm" | "timeoutMs" | "maxLiveObjects">
+
 // oxlint-disable-next-line eslint/no-redeclare -- an Effect schema and the type it decodes to share one public name
 export const SliceOptions = Schema.Struct({
-  vm: VmKind.pipe(Schema.withDecodingDefaultKey(Effect.succeed("ts" as const))),
+  vm: VmKind.pipe(Schema.withDecodingDefaultKey(Effect.succeed("auto" as const))),
   maxDepth: DepthLimit.pipe(Schema.withDecodingDefaultKey(Effect.succeed(48))),
   maxBranches: BranchBudget.pipe(Schema.withDecodingDefaultKey(Effect.succeed(400))),
   maxNodes: PositiveInt.pipe(Schema.withDecodingDefaultKey(Effect.succeed(24))),

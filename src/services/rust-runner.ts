@@ -1,3 +1,5 @@
+import { createRequire } from "node:module"
+
 import { Config, Context, Duration, Effect, FileSystem, Layer, Match, Option, Path, Schema, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 
@@ -8,6 +10,7 @@ import { settleVmResult, VmResult } from "../runtime/vm-result.ts"
 
 export interface RustExecuteOptions {
   readonly timeout: Duration.Input
+  readonly maxLiveObjects?: number | undefined
   readonly maxStdoutBytes?: number
   readonly maxStderrBytes?: number
 }
@@ -21,6 +24,15 @@ const MAX_STDOUT_BYTES = 64 * 1024 * 1024
 const MAX_STDERR_BYTES = 256 * 1024
 
 const binaryName = "forkcheck-rust-runner"
+
+const packagedRunner = (executable: string): string[] => {
+  const name = `@forkcheck/runner-${process.platform}-${process.arch}`
+  try {
+    return [createRequire(import.meta.url).resolve(`${name}/bin/${executable}`)]
+  } catch {
+    return []
+  }
+}
 
 const resolveBinary = Effect.gen(function* resolveBinary() {
   const path = yield* Path.Path
@@ -46,12 +58,14 @@ const resolveBinary = Effect.gen(function* resolveBinary() {
 
   const executable = path.sep === "\\" ? `${binaryName}.exe` : binaryName
   // Both src/services/ and the bundled dist/chunks/ sit two directories below the package root.
-  const local = path.resolve(path.dirname(file), "../../rust-runner/target/release", executable)
+  const root = path.resolve(path.dirname(file), "../..")
+  const local = path.join(root, "rust-runner/target/release", executable)
+  const bundled = path.join(root, "bin", executable)
 
   const directories = Option.getOrElse(paths, () => "").split(path.sep === "\\" ? ";" : ":")
   const searchPath = directories.flatMap((dir) => (dir === "" ? [] : [path.resolve(dir, executable)]))
 
-  for (const binary of [local, ...searchPath]) {
+  for (const binary of [...packagedRunner(executable), bundled, local, ...searchPath]) {
     const info = yield* fs.stat(binary).pipe(Effect.option)
 
     if (
@@ -82,7 +96,7 @@ const checkBinary = Effect.fn("RustRunner.checkBinary")(function* checkBinary(
             new RustRunnerError({
               reason: "MissingBinary",
               message:
-                `Rust runner not found at ${binary}. The default --vm ts works out of the box. ` +
+                `Rust runner not found at ${binary}. Use --vm ts for the bundled VM. ` +
                 "For --vm rust, run `pnpm run build:rust` or " +
                 "`cargo build --release --locked --manifest-path rust-runner/Cargo.toml` in the ForkCheck repository, " +
                 "then put forkcheck-rust-runner on PATH or set FORKCHECK_RUST_RUNNER to its executable path.",
@@ -183,7 +197,10 @@ export class RustRunner extends Context.Service<
         yield* checkBinary(fs, binary)
 
         const timeout = Duration.fromInputUnsafe(options.timeout)
-        const payload = JSON.stringify({ source: program, options: { timeoutMs: Duration.toMillis(timeout) } })
+        const payload = JSON.stringify({
+          source: program,
+          options: { timeoutMs: Duration.toMillis(timeout), maxLiveObjects: options.maxLiveObjects },
+        })
 
         const output = yield* run(payload, options).pipe(
           Effect.catchTag("PlatformError", (cause) =>

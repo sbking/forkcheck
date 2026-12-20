@@ -105,6 +105,22 @@ export interface CheckAPI {
    */
   assume(condition: boolean): void
 
+  /** Discard this branch, like assume(false). */
+  prune(): never
+
+  /**
+   * Memoize a pure state projection at choices, steps, scheduler turns and completion.
+   * Include all data affecting future behavior, including hidden locals and loop counters.
+   * Passing a value instead marks just the current state, like dedup(value).
+   */
+  stateKey(keyOrReader: unknown): void
+
+  /** Expand this key once. A repeated key ends the current branch without a failure. */
+  dedup(key: unknown): void
+
+  /** Alias for dedup(key). */
+  visited(key: unknown): void
+
   /**
    * Register a reader for shared state so every step and assertion failure
    * automatically captures a snapshot and computes field-by-field diffs.

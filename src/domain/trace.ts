@@ -1,5 +1,6 @@
 import { Schema } from "effect"
 
+import { SourceLocation } from "../runtime/source-location.ts"
 import { ActorName, BranchPath, DecisionIndex } from "./model.ts"
 
 // oxlint-disable-next-line eslint/no-redeclare -- an Effect schema and the type it decodes to share one public name
@@ -123,6 +124,7 @@ const traceEvents = <S extends Schema.Top, F extends Schema.Top>(snapshot: S, fr
   const Async = Schema.Struct({
     kind: Schema.Literal("async"),
     schedule: Schema.Array(Schema.Int),
+    jobLocations: Schema.optionalKey(Schema.Array(Schema.NullOr(SourceLocation))),
     value: Schema.String,
     ...located,
   })

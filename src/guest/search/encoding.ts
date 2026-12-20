@@ -1,16 +1,17 @@
 /** Encodes a guest value as a deterministic, type-tagged JSON tree (see `EncodedTree` on the host). */
-export function encodeValue(value: unknown, seen: Set<unknown> = new Set()): Array<unknown> {
+export function encodeValue(value: unknown, seen: Set<unknown> = new Set(), strict = false): Array<unknown> {
   if (value === null) return ["null"]
   if (value === undefined) return ["undefined"]
   const kind = typeof value
   if (kind === "string" || kind === "boolean") return [kind, value]
   if (kind === "number") return ["number", Object.is(value, -0) ? "-0" : String(value)]
   if (kind === "bigint") return ["bigint", String(value)]
+  if (strict && (kind !== "object" || seen.has(value))) throw new Error("State keys must be acyclic data")
   if (kind !== "object") return ["opaque", kind]
   if (seen.has(value)) return ["opaque", "cycle"]
 
   seen.add(value)
-  const encodeChild = (item: unknown) => encodeValue(item, seen)
+  const encodeChild = (item: unknown) => encodeValue(item, seen, strict)
   let encoded: Array<unknown>
   if (Array.isArray(value)) {
     const entries: Array<unknown> = []
@@ -26,9 +27,15 @@ export function encodeValue(value: unknown, seen: Set<unknown> = new Set()): Arr
     const record = value as Record<string, unknown> & { readonly constructor?: { readonly name?: string } }
     const proto: unknown = Object.getPrototypeOf(record)
     if (proto !== null && proto !== Object.prototype) {
+      if (strict) throw new Error("Use plain data for state keys")
       encoded = ["opaque", record.constructor?.name ?? "object"]
     } else {
-      encoded = ["object", Object.keys(record).sort().map((key) => [key, encodeChild(record[key])])]
+      encoded = [
+        "object",
+        Object.keys(record)
+          .sort()
+          .map((key) => [key, encodeChild(record[key])]),
+      ]
     }
   }
   seen.delete(value)

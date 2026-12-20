@@ -4,6 +4,6 @@ export class VmBudgetExceededError extends Schema.TaggedError<
   VmBudgetExceededError,
   { readonly brand: unique symbol }
 >()("VmBudgetExceededError", {
-  budget: Schema.Literals(["time", "output"]),
+  budget: Schema.Literals(["time", "output", "objects"]),
   message: Schema.String,
 }) {}

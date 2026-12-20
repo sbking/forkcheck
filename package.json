@@ -17,6 +17,7 @@
   },
   "files": [
     "dist",
+    "bin",
     "skills",
     "README.md",
     "LICENSE"
@@ -49,10 +50,11 @@
     "fmt:check": "oxfmt --check .",
     "lint": "oxlint --deny-warnings src scripts test",
     "test": "pnpm run build && vitest run",
-    "test:rust": "pnpm run build:rust && FORKCHECK_REQUIRE_RUST=1 vitest run test/rust-parity.test.ts test/rust-runner.test.ts",
+    "test:rust": "pnpm run build && pnpm run build:rust && FORKCHECK_REQUIRE_RUST=1 vitest run test/rust-parity.test.ts test/rust-runner.test.ts test/search-v02.test.ts test/cli.test.ts",
     "test:packed": "node scripts/test-packed.ts",
     "check": "pnpm run fmt:check && pnpm run lint && pnpm run typecheck && pnpm test",
-    "prepack": "pnpm run build"
+    "prepack": "pnpm run build",
+    "pack:runner": "node scripts/pack-runner.ts"
   },
   "dependencies": {
     "acorn": "8.19.0",
@@ -69,6 +71,13 @@
     "typescript": "7.0.2",
     "vite": "8.4.0",
     "vitest": "5.1.2"
+  },
+  "optionalDependencies": {
+    "@forkcheck/runner-darwin-arm64": "0.2.0",
+    "@forkcheck/runner-darwin-x64": "0.2.0",
+    "@forkcheck/runner-linux-arm64": "0.2.0",
+    "@forkcheck/runner-linux-x64": "0.2.0",
+    "@forkcheck/runner-win32-x64": "0.2.0"
   },
   "engines": {
     "bun": ">=1.4",

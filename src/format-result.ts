@@ -7,6 +7,10 @@ const banner = (result: CheckResult): string =>
   Match.value(result.status).pipe(
     Match.when("PASS", () => "PASS (all modeled branches explored)"),
     Match.when("COUNTEREXAMPLE", () => `COUNTEREXAMPLE FOUND (${result.counterexamples[0]?.depth ?? 0} decisions)`),
+    Match.when(
+      "VACUOUS",
+      () => "VACUOUS (all branches pruned, no completions). Check assumptions or use --allow-vacuous."
+    ),
     Match.when("TRUNCATED", () => "TRUNCATED (budget reached)"),
     Match.exhaustive
   )
@@ -57,7 +61,15 @@ const traceEventLines = (event: TraceEvent, stepNumber: number): string[] => {
     }
 
     case "async": {
-      return [`     ↳ async schedule [${event.schedule.join(",")}] → ${event.value}${line}`]
+      const jobs =
+        event.jobLocations?.flatMap((location, index) =>
+          location === null
+            ? []
+            : [
+                `       job ${event.schedule[index]} at ${location.file ?? "model.ts"}:${location.line}:${location.column + 1}`,
+              ]
+        ) ?? []
+      return [`     ↳ async schedule [${event.schedule.join(",")}] → ${event.value}${line}`, ...jobs]
     }
 
     case "assert": {
@@ -98,11 +110,18 @@ export const formatResult = (result: CheckResult, replayCommand?: (decisions: st
       `completed: ${metrics.completed}`,
       `schedule forks: ${metrics.scheduleForks}`,
       `fault/choice forks: ${metrics.choiceForks}`,
+      ...(metrics.statesVisited > 0
+        ? [`states visited: ${metrics.statesVisited}`, `duplicates pruned: ${metrics.dedupPruned}`]
+        : []),
       `elapsed ms: ${metrics.elapsedMs}`,
     ].join(" | "),
   ]
 
-  const bound = result.truncated ? [`Bound reached: ${result.reasons.join(", ")}`] : []
+  const bound = result.bounds?.length
+    ? result.bounds.map(({ name, limit, raiseWith }) => `Bound reached: ${name}=${limit} (raise with ${raiseWith})`)
+    : result.truncated
+      ? [`Bound reached: ${result.reasons.join(", ")}`]
+      : []
   const failures = result.counterexamples.flatMap((failure) => counterexampleLines(failure, replayCommand))
 
   return [...summary, ...bound, ...failures].join("\n")

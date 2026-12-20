@@ -54,8 +54,9 @@ describe("domain schemas", () => {
       const options = yield* Schema.decodeEffect(CheckOptions)({ maxBranches: 10 })
 
       const defaults: CheckOptions = {
-        vm: "ts",
-        strategy: "bfs",
+        vm: "auto",
+        strategy: "iddfs",
+        allowVacuous: false,
         maxBranches: BranchBudget.make(10),
         maxDepth: DepthLimit.make(48),
         maxCounterexamples: 10,
@@ -497,7 +498,7 @@ describe("guest engine source", () => {
         assert.include(error.message, "TypeError")
         assert.isDefined(error.location)
         const moduleLine = error.location.line - inspectModule.startLine + 1
-        assert.include(sourceLines[moduleLine - 1], "config.maxDepth")
+        assert.include(sourceLines[moduleLine - 1], "config.maxBranches")
       })
     )
 

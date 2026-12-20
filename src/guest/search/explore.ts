@@ -7,7 +7,8 @@ import type { ExploreConfig, ForkKind, QueuedBranch, Session, TraceEvent } from 
 declare const Fx: FxGlobal
 
 /**
- * Searches every interleaving and choice of a model, breadth first (shortest counterexample first) or depth first.
+ * The default hybrid explores shallow layers breadth first, then drains deeper subtrees depth first.
+ * Unlike restarting from the root at each depth, this visits each prefix once and counts it once.
  *
  * Rolls branch outcomes up into per-prefix stat nodes (`[parentId, decision, pass, fail, pruned, trunc]`, flat), up to
  * `maxStatNodes`, so the host can show outcome counts for any prefix without recording the tree. `prefix` roots the
@@ -22,6 +23,8 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
     branches: 1,
     completed: 0,
     assumptionsPruned: 0,
+    dedupPruned: 0,
+    statesVisited: 0,
     scheduleForks: 0,
     choiceForks: 0,
     maxDepthReached: 0,
@@ -29,6 +32,10 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
     continuationsResumed: 0,
     worldsForked: 0,
   })
+  // Store only immutable keys and depths outside rewindable worlds. A shorter path can still
+  // reach a failure beyond the previous path's depth budget, so it must reopen the state.
+  const visitedDepth = Fx.shared<Record<string, number>>({})
+  const bounds = Fx.shared<Array<{ name: string; limit: number; raiseWith: string }>>([])
   const reasons = Fx.shared<Array<string>>([])
   const failures = Fx.shared<Array<string>>([])
   const failureKeys = Fx.shared<Record<string, boolean>>({})
@@ -43,14 +50,19 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
   const statOverflow = Fx.shared(false)
   const queue = Fx.shared<Array<QueuedBranch | null>>([])
 
+  const SHALLOW_DEPTH = 6
+  const MAX_LAYER_WIDTH = 512
   const STAT_STRIDE = 6
   const STAT_PASS = 2
   const STAT_FAIL = 3
   const STAT_PRUNED = 4
   const STAT_TRUNC = 5
 
-  const addReason = (reason: string) => {
-    if (!reasons.value.includes(reason)) reasons.value.push(reason)
+  const addReason = (name: string, limit: number, raiseWith: string) => {
+    if (!reasons.value.includes(name)) reasons.value.push(name)
+    if (!bounds.value.some((b) => b.name === name && b.limit === limit && b.raiseWith === raiseWith)) {
+      bounds.value.push({ name, limit, raiseWith })
+    }
   }
 
   const addTreeNode = (node: {
@@ -84,14 +96,17 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
     return id
   }
 
-  const rollup = (ancestors: Array<number>, column: number, failPath: Array<number> | null) => {
-    for (const id of ancestors) {
-      if (id < 0) continue
-      const slot = id * STAT_STRIDE + column
-      stats.value[slot] = (stats.value[slot] ?? 0) + 1
-      if (failPath !== null && statFailPaths.value[String(id)] === undefined) {
-        statFailPaths.value[String(id)] = JSON.stringify(failPath)
-      }
+  // Charge only the closest recorded prefix on the hot path. Every child has a
+  // greater ID than its parent, so one reverse scan can total all outcomes.
+  // Record first failures immediately to preserve search order, even under BFS.
+  const countOutcome = (id: number, column: number, failPath: Array<number> | null) => {
+    const slot = id * STAT_STRIDE + column
+    stats.value[slot] = (stats.value[slot] ?? 0) + 1
+    if (failPath === null) return
+    const encoded = JSON.stringify(failPath)
+    while (id >= 0 && statFailPaths.value[String(id)] === undefined) {
+      statFailPaths.value[String(id)] = encoded
+      id = stats.value[id * STAT_STRIDE] ?? -1
     }
   }
 
@@ -111,7 +126,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
   }
 
   const skippedAfterStop = () => {
-    if (capped.value) addReason("maxCounterexamples")
+    if (capped.value) addReason("maxCounterexamples", config.maxCounterexamples, "--max-counterexamples")
   }
 
   const resumeFork = (k: Continuation<number, void>, kind: ForkKind, optionCount: number, index: number) => {
@@ -128,8 +143,8 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
       }
       if (i > 0) {
         if (metrics.value.branches >= config.maxBranches) {
-          addReason("maxBranches")
-          rollup(item.ancestors, STAT_TRUNC, null)
+          addReason("maxBranches", config.maxBranches, "--max-branches")
+          countOutcome(item.statId, STAT_TRUNC, null)
           break
         }
         countFork(item.kind)
@@ -143,7 +158,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
       return(): void {},
       branch(request, k): void {
         metrics.value.continuationsCaptured++
-        const { kind, optionCount, replayCursor, depth, parentNodeId, ancestors, path } = request
+        const { kind, optionCount, replayCursor, depth, parentNodeId, statId, path } = request
         if (replay !== null) {
           const next = replay[replayCursor]
           if (next === undefined || next < 0 || next >= optionCount) {
@@ -153,8 +168,8 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
           return
         }
         if (depth >= config.maxDepth) {
-          addReason("maxDepth")
-          rollup(ancestors, STAT_TRUNC, null)
+          addReason("maxDepth", config.maxDepth, "--max-depth")
+          countOutcome(statId, STAT_TRUNC, null)
           addTreeNode({
             parentId: parentNodeId,
             kind: "truncated",
@@ -170,9 +185,15 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
           resumeFork(k, kind, optionCount, Math.max(0, Math.min(optionCount - 1, prefix[depth] ?? 0)))
           return
         }
-        const item: QueuedBranch = { continuation: k, optionCount, kind, ancestors, parentNodeId, path }
-        if (config.strategy === "bfs") queue.value.push(item)
-        else expand(item)
+        const item: QueuedBranch = { continuation: k, optionCount, kind, statId }
+        // Bound both the layer depth and width. A wide choice must never retain an
+        // unbounded number of suspended worlds while waiting for the next layer.
+        if (
+          config.strategy === "bfs" ||
+          (config.strategy === "iddfs" && depth <= SHALLOW_DEPTH && queue.value.length < MAX_LAYER_WIDTH)
+        ) {
+          queue.value.push(item)
+        } else expand(item)
       },
       prune(k): void {
         metrics.value.continuationsCaptured++
@@ -180,12 +201,37 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
       },
     }),
   ).run(() => {
-    const ancestors: Array<number> = [0]
+    let recordedId = 0
     let statId = 0
     let nodeId = rootNodeId
 
     runModel(Search, loadModel, {
       observe: true,
+      maxBranches: config.maxBranches,
+      ...(replay === null
+        ? {
+            visit: (key: string, session: Session) => {
+              const depth = session.branchPath.length
+              if (depth < prefix.length) return
+              const previous = visitedDepth.value[key]
+              if (previous !== undefined && previous <= depth) {
+                metrics.value.dedupPruned++
+                countOutcome(recordedId, STAT_PRUNED, null)
+                addTreeNode({
+                  parentId: nodeId,
+                  kind: "pruned",
+                  edgeLabel: "duplicate",
+                  label: "already visited",
+                  depth,
+                  decisions: session.decisions.slice(),
+                })
+                Search.prune()
+              }
+              if (previous === undefined) metrics.value.statesVisited++
+              visitedDepth.value[key] = depth
+            },
+          }
+        : {}),
       actor: (name) => {
         if (!actors.value.includes(name)) actors.value.push(name)
       },
@@ -210,14 +256,15 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
           replayCursor: session.decisions.length,
           depth: session.branchPath.length,
           parentNodeId: nodeId,
-          ancestors: ancestors.slice(),
-          path: session.decisions.slice(),
+          statId: recordedId,
+          path: config.recordTree ? session.decisions.slice() : [],
         })
         statId = statChild(statId, chosen)
-        if (statId >= 0) ancestors.push(statId)
+        if (statId >= 0) recordedId = statId
         return chosen
       },
       forked: (kind, edgeLabel, label, session) => {
+        if (!config.recordTree) return
         const child = addTreeNode({
           parentId: nodeId,
           kind: kind === "choice" ? "choice" : "schedule",
@@ -245,7 +292,12 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
               return replay.slice(offset + 2, offset + 2 + length)
             },
           }),
-      asyncTruncated: () => addReason("maxBranches"),
+      asyncTruncated: (limit, overridden) =>
+        addReason(
+          "maxAsyncBranches",
+          limit,
+          overridden ? "exploreAsync(fn, verdict, { maxBranches })" : "--max-branches",
+        ),
       fail: (message, session) => {
         if (replay !== null && session.decisions.length !== replay.length) {
           throw new Error(
@@ -253,7 +305,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
           )
         }
         const branchPath = session.branchPath.slice()
-        rollup(ancestors, STAT_FAIL, branchPath)
+        countOutcome(recordedId, STAT_FAIL, branchPath)
         const key = JSON.stringify([session.decisions, message])
         if (failureKeys.value[key] === undefined) {
           failureKeys.value[key] = true
@@ -285,7 +337,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
       },
       prune: (session) => {
         metrics.value.assumptionsPruned++
-        rollup(ancestors, STAT_PRUNED, null)
+        countOutcome(recordedId, STAT_PRUNED, null)
         addTreeNode({
           parentId: nodeId,
           kind: "pruned",
@@ -301,7 +353,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
         }
         metrics.value.completed++
         if (firstPass.value === null) firstPass.value = JSON.stringify(session.branchPath)
-        rollup(ancestors, STAT_PASS, null)
+        countOutcome(recordedId, STAT_PASS, null)
         addTreeNode({
           parentId: nodeId,
           kind: "pass",
@@ -335,6 +387,14 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
     throw new Error("Replay completed without reproducing an assertion failure")
   }
 
+  const rows = stats.value
+  for (let offset = rows.length - STAT_STRIDE; offset > 0; offset -= STAT_STRIDE) {
+    const parent = (rows[offset] ?? 0) * STAT_STRIDE
+    for (let column = STAT_PASS; column <= STAT_TRUNC; column++) {
+      rows[parent + column] = (rows[parent + column] ?? 0) + (rows[offset + column] ?? 0)
+    }
+  }
+
   const failPaths: Record<string, Array<number>> = {}
   for (const id of Object.keys(statFailPaths.value)) {
     const raw = statFailPaths.value[id]
@@ -343,6 +403,7 @@ export function explore(config: ExploreConfig, loadModel: () => unknown) {
 
   return {
     reasons: reasons.value,
+    bounds: bounds.value,
     actors: actors.value,
     metrics: metrics.value,
     counterexamples: failures.value.map((json) => JSON.parse(json)),

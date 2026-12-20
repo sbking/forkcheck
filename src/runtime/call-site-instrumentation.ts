@@ -19,6 +19,7 @@ import { Predicate } from "effect"
 
 export interface CallSiteHook {
   readonly hook: string
+  readonly includeSite?: boolean
   readonly methods: readonly string[]
 }
 
@@ -163,7 +164,7 @@ export const callSiteEdits = (entry: FunctionNode, receiver: string, hook: CallS
   const methods = new Set(hook.methods)
   const edits: CallSiteEdit[] = []
 
-  const instrument = (call: CallExpression) => {
+  const instrument = (call: CallExpression, receivers: ReadonlySet<string>) => {
     const { callee } = call
 
     if (callee.type !== "MemberExpression" || callee.computed || callee.optional) {
@@ -172,7 +173,7 @@ export const callSiteEdits = (entry: FunctionNode, receiver: string, hook: CallS
 
     const { object, property } = callee
 
-    if (object.type !== "Identifier" || object.name !== receiver) {
+    if (object.type !== "Identifier" || !receivers.has(object.name)) {
       return
     }
 
@@ -187,78 +188,51 @@ export const callSiteEdits = (entry: FunctionNode, receiver: string, hook: CallS
       edits.push({
         start: object.end,
         end: object.end,
-        text: `.${hook.hook}(${line})`,
+        text: `.${hook.hook}(${line}${hook.includeSite ? `,${property.start}` : ""})`,
         line: end.line,
         column: end.column,
       })
     }
   }
 
-  const visitSwitch = (node: SwitchStatement) => {
-    visit(node.discriminant)
-
-    if (lexicalNamesIn(node.cases.flatMap((switchCase) => switchCase.consequent)).includes(receiver)) {
-      return
-    }
-
-    for (const switchCase of node.cases) {
-      visit(switchCase)
-    }
+  const scoped = (outer: ReadonlySet<string>, names: readonly string[]) => {
+    const bindings = new Set(outer)
+    for (const name of names) bindings.delete(name)
+    return bindings
   }
 
-  const visitFunction = (fn: FunctionNode, isEntry: boolean): void => {
-    if (!isEntry && ownNamesOf(fn).includes(receiver)) {
-      return
-    }
-
-    for (const param of isEntry ? fn.params.slice(1) : fn.params) {
-      visit(param)
-    }
-
-    const { body } = fn
-
-    if (body.type !== "BlockStatement") {
-      visit(body)
-
-      return
-    }
-
-    if (!isEntry && [...varNamesIn(body), ...lexicalNamesIn(body.body)].includes(receiver)) {
-      return
-    }
-
-    for (const statement of body.body) {
-      visit(statement)
-    }
+  const visitSwitch = (node: SwitchStatement, outer: Set<string>) => {
+    visit(node.discriminant, outer)
+    const bindings = scoped(outer, lexicalNamesIn(node.cases.flatMap((item) => item.consequent)))
+    for (const item of node.cases) visit(item, bindings)
   }
 
-  const visit = (node: AnyNode): void => {
-    if (isFunctionNode(node)) {
-      visitFunction(node, false)
-
-      return
-    }
-
-    if (node.type === "SwitchStatement") {
-      visitSwitch(node)
-
-      return
-    }
-
-    if (node.type === "CallExpression") {
-      instrument(node)
-    }
-
-    if (blockNamesOf(node).includes(receiver)) {
-      return
-    }
-
-    for (const child of childrenOf(node)) {
-      visit(child)
-    }
+  const visitFunction = (fn: FunctionNode, outer: Set<string>, isEntry = false): void => {
+    const bindings = isEntry ? outer : scoped(outer, ownNamesOf(fn))
+    for (const param of isEntry ? fn.params.slice(1) : fn.params) visit(param, bindings)
+    visit(fn.body, isEntry ? bindings : scoped(bindings, varNamesIn(fn.body)))
   }
 
-  visitFunction(entry, true)
+  const visit = (node: AnyNode, outer: Set<string>): void => {
+    if (isFunctionNode(node)) return visitFunction(node, outer)
+    if (node.type === "SwitchStatement") return visitSwitch(node, outer)
+    if (node.type === "CallExpression") instrument(node, outer)
+
+    // A const alias is stable. Mutable bindings could be reassigned to unrelated objects.
+    if (node.type === "VariableDeclaration" && node.kind === "const") {
+      for (const declaration of node.declarations) {
+        visit(declaration, outer)
+        const { id, init } = declaration
+        if (id.type === "Identifier" && init?.type === "Identifier" && outer.has(init.name)) outer.add(id.name)
+      }
+      return
+    }
+    const names = blockNamesOf(node)
+    const bindings = names.length > 0 ? scoped(outer, names) : outer
+    for (const child of childrenOf(node)) visit(child, bindings)
+  }
+
+  visitFunction(entry, new Set([receiver]), true)
 
   return edits
 }

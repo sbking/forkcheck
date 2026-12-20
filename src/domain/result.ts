@@ -12,7 +12,7 @@ import {
 } from "./trace.ts"
 
 // oxlint-disable-next-line eslint/no-redeclare -- an Effect schema and the type it decodes to share one public name
-export const TruncationReason = Schema.Literals(["maxBranches", "maxDepth", "maxCounterexamples"])
+export const TruncationReason = Schema.Literals(["maxBranches", "maxAsyncBranches", "maxDepth", "maxCounterexamples"])
 
 export type TruncationReason = typeof TruncationReason.Type
 
@@ -20,7 +20,17 @@ const VmCounterDefaultingToZero = Schema.Int.check(Schema.isGreaterThanOrEqualTo
   Schema.withDecodingDefaultKey(Effect.succeed(0))
 )
 
+const Bounds = Schema.Array(
+  Schema.Struct({
+    name: TruncationReason,
+    limit: Schema.Int,
+    raiseWith: Schema.String,
+  })
+)
+
 const searchCounters = {
+  dedupPruned: VmCounterDefaultingToZero,
+  statesVisited: VmCounterDefaultingToZero,
   branches: Schema.Int,
   completed: Schema.Int,
   assumptionsPruned: Schema.Int,
@@ -41,7 +51,7 @@ export const CheckMetrics = Schema.Struct({
 export type CheckMetrics = typeof CheckMetrics.Type
 
 // oxlint-disable-next-line eslint/no-redeclare -- an Effect schema and the type it decodes to share one public name
-export const CheckStatus = Schema.Literals(["PASS", "COUNTEREXAMPLE", "TRUNCATED"])
+export const CheckStatus = Schema.Literals(["PASS", "COUNTEREXAMPLE", "TRUNCATED", "VACUOUS"])
 
 export type CheckStatus = typeof CheckStatus.Type
 
@@ -197,6 +207,7 @@ const statFailPathsProblem = (report: {
 // oxlint-disable-next-line eslint/no-redeclare -- an Effect schema and the type it decodes to share one public name
 export const GuestExploreReport = Schema.Struct({
   reasons: Schema.Array(TruncationReason),
+  bounds: Schema.optionalKey(Bounds),
   actors: Schema.Array(ActorName),
   metrics: Schema.Struct(searchCounters),
   counterexamples: Schema.Array(GuestCounterexample),
@@ -214,6 +225,7 @@ export const CheckResult = Schema.Struct({
   status: CheckStatus,
   truncated: Schema.Boolean,
   reasons: Schema.Array(TruncationReason),
+  bounds: Schema.optionalKey(Bounds),
   actors: Schema.Array(ActorName),
   metrics: CheckMetrics,
   counterexamples: Schema.Array(Counterexample),
@@ -249,6 +261,7 @@ export const ProbeResult = Schema.Struct({
   status: CheckStatus,
   truncated: Schema.Boolean,
   reasons: Schema.Array(TruncationReason),
+  bounds: Schema.optionalKey(Bounds),
   counterexamples: Schema.Array(Counterexample),
   firstPassBranchPath: Schema.NullOr(BranchPath),
   prefixStats: PrefixStats,

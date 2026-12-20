@@ -65,6 +65,7 @@ export function expandPrefix(config: ExpandConfig, loadModel: () => unknown) {
     }),
   ).run(() => {
     runModel(Search, loadModel, {
+      maxBranches: config.maxBranches,
       observe: false,
       fork: (request, session) => {
         const branchPath = session.branchPath
@@ -74,7 +75,7 @@ export function expandPrefix(config: ExpandConfig, loadModel: () => unknown) {
             kind: "truncated",
             prompt: request.prompt,
             childrenCount: request.optionCount,
-            message: `Reached maxDepth (${config.maxDepth})`,
+            message: `Reached maxDepth=${config.maxDepth} (raise maxDepth or --max-depth)`,
           })
           Search.prune()
         }
@@ -97,7 +98,7 @@ export function expandPrefix(config: ExpandConfig, loadModel: () => unknown) {
           replayCursor: 0,
           depth,
           parentNodeId: -1,
-          ancestors: [],
+          statId: -1,
           path: [],
         })
       },

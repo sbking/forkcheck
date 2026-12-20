@@ -86,6 +86,85 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
     })
   )
 
+  it.effect("inherits the CLI budget above 1024 and reports the source of an async limit", () =>
+    Effect.gen(function* asyncBudget() {
+      const fs = yield* FileSystem.FileSystem
+      const dir = yield* fs.makeTempDirectoryScoped()
+      const file = `${dir}/promises.ts`
+      const source = `export default c => c.exploreAsync(async () => {
+        async function task() { await null }
+        await Promise.all([task(), task(), task(), task()])
+      }, () => null)`
+      yield* fs.writeFileString(file, source)
+      const cut = yield* runCli([file, "--max-branches", "1025"])
+      assert.strictEqual(cut.exitCode, 2, cut.stderr)
+      assert.include(cut.stdout, "completed: 1025")
+      assert.include(cut.stdout, "maxAsyncBranches=1025 (raise with --max-branches)")
+      yield* fs.writeFileString(file, source.replace("null)", "null, {maxBranches: 2})"))
+      const override = yield* runCli([file, "--max-branches", "25000", "--json"])
+      assert.strictEqual(override.exitCode, 2, override.stderr)
+      const result = yield* Schema.decodeEffect(Schema.fromJsonString(CheckResult))(override.stdout)
+      assert.strictEqual(result.metrics.completed, 2)
+      assert.deepStrictEqual(result.bounds, [
+        { name: "maxAsyncBranches", limit: 2, raiseWith: "exploreAsync(fn, verdict, { maxBranches })" },
+      ])
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("flags vacuity, honors the opt-out and preserves counterexample and truncation precedence", () =>
+    Effect.gen(function* vacuity() {
+      const fs = yield* FileSystem.FileSystem
+      const dir = yield* fs.makeTempDirectoryScoped()
+      const file = `${dir}/prune.ts`
+      yield* fs.writeFileString(file, 'export default c => { if(c.maybe("x")) c.assume(false); c.prune() }')
+      const vacuous = yield* runCli([file])
+      assert.strictEqual(vacuous.exitCode, 2, vacuous.stderr)
+      assert.include(vacuous.stdout, "VACUOUS")
+      assert.include(vacuous.stdout, "--allow-vacuous")
+      assert.strictEqual((yield* runCli([file, "--allow-vacuous"])).exitCode, 0)
+      const depth = yield* runCli([file, "--max-depth", "0"])
+      assert.include(depth.stdout, "maxDepth=0 (raise with --max-depth)")
+      const cut = yield* runCli([file, "--max-branches", "1"])
+      assert.include(cut.stdout, "TRUNCATED")
+      assert.include(cut.stdout, "maxBranches=1 (raise with --max-branches)")
+      yield* fs.writeFileString(file, 'export default c => { if(!c.maybe("x")) c.prune(); c.assert(false, "boom") }')
+      assert.strictEqual((yield* runCli([file])).exitCode, 1)
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("auto falls back for missing runners and never hides a failing executable", () =>
+    Effect.gen(function* automaticVm() {
+      const fs = yield* FileSystem.FileSystem
+      const dir = yield* fs.makeTempDirectoryScoped()
+      const env = { FORKCHECK_RUST_RUNNER: `${dir}/runner` }
+      const args = ["scenario", "fencing-lock", "--variant", "fixed"]
+      assert.strictEqual((yield* runCli([...args, "--vm", "auto"], env)).exitCode, 0)
+      yield* fs.writeFileString(env.FORKCHECK_RUST_RUNNER, "#!/bin/sh\ncat >/dev/null\nexit 17\n")
+      yield* fs.chmod(env.FORKCHECK_RUST_RUNNER, 0o755)
+      const broken = yield* runCli(args, env)
+      assert.strictEqual(broken.exitCode, 3)
+      assert.include(broken.stderr, "exited 17")
+      assert.strictEqual((yield* runCli([...args, "--vm", "ts"], env)).exitCode, 0)
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("names timeout and live-object budgets and gives flags to raise them", () =>
+    Effect.gen(function* resourceFlags() {
+      const fs = yield* FileSystem.FileSystem
+      const dir = yield* fs.makeTempDirectoryScoped()
+      const file = `${dir}/loop.ts`
+      yield* fs.writeFileString(file, "export default () => { while (true) {} }")
+      const timed = yield* runCli([file, "--timeout-ms", "50"])
+      assert.strictEqual(timed.exitCode, 3)
+      assert.include(timed.stderr, "timeoutMs=50 (raise with --timeout-ms)")
+      if (process.env.FORKCHECK_REQUIRE_RUST === "1") {
+        const limited = yield* runCli(["scenario", "fencing-lock", "--max-live-objects", "2000"])
+        assert.strictEqual(limited.exitCode, 3)
+        assert.include(limited.stderr, "maxLiveObjects=2000 (raise with --max-live-objects")
+      }
+    }).pipe(Effect.scoped)
+  )
+
   it.effect("lists the scenario catalog", () =>
     Effect.gen(function* listsScenarioCatalog() {
       const listed = yield* runCli(["list"])
@@ -199,7 +278,6 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
         ["syntax", "export const n = 1\nconst x = ;\nexport default function model() {}", "2:11", "Unexpected token"],
         ["async", "export default async function model() {}", "1:16", "check.exploreAsync("],
         ["yield", "export default function model(m) {\n  m.yield()\n}", "2:3", "check.spawn("],
-        ["enum", "enum Color { Red }\nexport default () => Color.Red", "1:1", "as const"],
         ["namespace", "namespace A { export const k = 1 }", "1:1", "erasable TypeScript"],
         ["missing", "const x = 0", "1:1", "export default function model(check: CheckAPI)"],
       ] as const

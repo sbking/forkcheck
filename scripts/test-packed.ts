@@ -28,13 +28,21 @@ function cli(status: number, ...args: string[]): string {
 
 try {
   const supplied = process.argv[2]
+  const runner = process.argv[3]
   if (!supplied) execFileSync("pnpm", ["pack", "--pack-destination", dir], { stdio: "inherit" })
   const archive = supplied ? resolve(supplied) : file(`forkcheck-${manifest.version}.tgz`)
 
   write("package.json", JSON.stringify({ private: true, type: "module" }))
   execFileSync(
     "npm",
-    ["install", "--no-audit", "--no-fund", archive, `typescript@${manifest.devDependencies.typescript}`],
+    [
+      "install",
+      "--no-audit",
+      "--no-fund",
+      archive,
+      ...(runner ? [resolve(runner)] : []),
+      `typescript@${manifest.devDependencies.typescript}`,
+    ],
     {
       cwd: dir,
       stdio: "inherit",
@@ -52,6 +60,10 @@ try {
   assert.ok(cli(0, "--version").includes(manifest.version))
   assert.match(cli(0, "list"), /fencing-lock/u)
   const scenario = ["scenario", "fencing-lock"]
+  if (runner) {
+    assert.match(cli(0, ...scenario, "--variant", "fixed", "--vm", "rust"), /PASS/u)
+    assert.match(cli(3, ...scenario, "--max-live-objects", "2000"), /maxLiveObjects=2000/u)
+  }
   const failure = cli(1, ...scenario)
   const decisions = /--replay ([\d,]+)/u.exec(failure)?.[1]
   assert.ok(decisions, failure)
@@ -74,7 +86,7 @@ try {
   write("bank.ts", 'import "node:fs"\nexport function credit(n: number) { return n + 1 }')
   assert.match(cli(3, "model.ts"), /bank\.ts:1:1 +UnsupportedImportError/u)
   write("bank.ts", 'import "./model.ts"\nexport function credit(n: number) { return n + 1 }')
-  assert.match(cli(3, "model.ts"), /model\.ts -> bank\.ts -> model\.ts/u)
+  assert.match(cli(0, "model.ts"), /PASS/u)
   write("bank.ts", "export function credit(n: number) {\n  const x: number = ;\n}")
   assert.match(cli(3, "model.ts"), /bank\.ts:2:21 +ModelSyntaxError/u)
 

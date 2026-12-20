@@ -6,7 +6,7 @@
  * - `encoding.ts`: deterministic value encoder and async schedule counting
  * - `effects.ts`: ForkScript algebraic effect definitions (`Search`, `Actor`, `Fx.Schedule`)
  * - `kernel.ts`: the `runModel` actor scheduler and `CheckAPI` implementation
- * - `explore.ts`: BFS/DFS search with replay, prefix rooting, and stat rollups
+ * - `explore.ts`: Hybrid, BFS and DFS search with replay, prefix rooting, and stat rollups
  * - `inspect.ts`: linear branch-path spine and trace replay
  * - `expand.ts`: breadth-first prefix tree expansion
  *

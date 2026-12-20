@@ -41,11 +41,16 @@ export function inspectPath(config: InspectConfig, loadModel: () => unknown) {
     }
 
     runModel(Search, loadModel, {
+      maxBranches: config.maxBranches,
       observe: true,
       fork: (request, session) => {
         const depth = session.branchPath.length
         if (depth >= config.maxDepth) {
-          finish(session, "truncated", `Reached maxDepth (${config.maxDepth}) along this branch.`)
+          finish(
+            session,
+            "truncated",
+            `Reached maxDepth=${config.maxDepth} (raise maxDepth or --max-depth) along this branch.`,
+          )
           Search.prune()
         }
         const requested = depth < config.branchPath.length ? (config.branchPath[depth] ?? 0) : 0

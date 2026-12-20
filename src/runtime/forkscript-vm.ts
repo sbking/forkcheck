@@ -1,6 +1,6 @@
 import { Context, Duration, Effect, Layer, Schema } from "effect"
 import type { Types } from "effect"
-import { Runtime } from "forkscript/effect"
+import type { Runtime } from "forkscript/effect"
 
 import type { VmError } from "./errors.ts"
 import { settleVmResult, VmResult } from "./vm-result.ts"
@@ -40,6 +40,7 @@ export class ForkScriptVm extends Context.Service<
     ForkScriptVm,
     ForkScriptVm.of({
       execute: Effect.fn("ForkScriptVm.execute")(function* execute(program: string, options: ExecuteOptions = {}) {
+        const { Runtime } = yield* Effect.promise(() => import("forkscript/effect"))
         const runtime = Runtime.make({ typescript: false, limits: limitsOf(options) })
         const result = yield* runtime.execute(program)
 

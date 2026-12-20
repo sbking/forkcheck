@@ -6,10 +6,10 @@ import { transform } from "sucrase"
 import { childrenOf, patternNames } from "./call-site-instrumentation.ts"
 import type { Edit } from "./call-site-instrumentation.ts"
 import { ModelSyntaxError } from "./model-syntax-error.ts"
+import { privateFieldEdits } from "./private-fields.ts"
 import { SourceLocation } from "./source-location.ts"
 import { strippedColumnsOf } from "./source-map-columns.ts"
-import { strippedToOriginal } from "./stripped-column.ts"
-import type { StrippedColumn } from "./stripped-column.ts"
+import { StrippedColumn, strippedToOriginal } from "./stripped-column.ts"
 import { UnsupportedImportError } from "./unsupported-import-error.ts"
 
 export interface ModuleRequest {
@@ -120,7 +120,7 @@ export const unsupportedImport = (
     ].join("\n"),
   })
 
-const nonErasable = /\b(?:enum|namespace|module)\b/u
+const nonErasable = /\b(?:namespace|module)\b/u
 
 const checkErasable = (source: string, file?: string): ModelSyntaxError | undefined => {
   if (!nonErasable.test(source)) {
@@ -132,7 +132,7 @@ const checkErasable = (source: string, file?: string): ModelSyntaxError | undefi
   for (const token of tokens) {
     const keyword = source.slice(token.start, token.end)
 
-    if (token.type.label !== "name" || !["enum", "namespace", "module"].includes(keyword)) {
+    if (token.type.label !== "name" || !["namespace", "module"].includes(keyword)) {
       continue
     }
 
@@ -291,16 +291,58 @@ export const parseModelModule = Effect.fnUntraced(function* parseModelModule(sou
     return yield* invalid
   }
 
-  const stripped = yield* Effect.try({
+  let stripped = yield* Effect.try({
     try: () => stripModel(source, file),
     catch: (cause) => syntaxError(cause, file),
   })
 
-  const program = yield* Effect.try({
-    try: () =>
-      parse(stripped.js, { ecmaVersion: "latest", sourceType: "module", locations: true, allowHashBang: true }),
-    catch: (cause) => syntaxError(cause, file, stripped.strippedColumns, false),
-  })
+  const parseJs = () =>
+    Effect.try({
+      try: () =>
+        parse(stripped.js, { ecmaVersion: "latest", sourceType: "module", locations: true, allowHashBang: true }),
+      catch: (cause) => syntaxError(cause, file, stripped.strippedColumns, false),
+    })
+  let program = yield* parseJs()
+  if (stripped.js.includes("#")) {
+    const changes = yield* Effect.try({
+      try: () => privateFieldEdits(program, stripped.js, stripped.strippedColumns, file),
+      catch: (cause) => (cause instanceof ModelSyntaxError ? cause : syntaxError(cause, file)),
+    })
+    if (changes.length > 0) {
+      // Private-field lowering keeps source lines intact. Compose its column shifts with Sucrase's.
+      const columns = [...stripped.strippedColumns]
+      let shift = 0
+      let lastLine = 0
+      for (const edit of changes.toSorted((a, b) => a.start - b.start)) {
+        const delta = edit.text.length - (edit.end - edit.start)
+        if (delta === 0) continue
+        const before = stripped.js.slice(0, edit.start)
+        const line = before.split("\n").length
+        if (lastLine !== line) shift = 0
+        lastLine = line
+        const end = edit.end - before.lastIndexOf("\n") - 1
+        for (const [index, item] of columns.entries()) {
+          if (item.line === line && item.generated >= end + shift) {
+            columns[index] = new StrippedColumn({ ...item, generated: item.generated + delta })
+          }
+        }
+        shift += delta
+        columns.push(
+          new StrippedColumn({
+            line,
+            generated: end + shift,
+            original: strippedToOriginal(stripped.strippedColumns, line, end),
+          })
+        )
+      }
+      stripped = {
+        ...stripped,
+        js: applyEdits(stripped.js, changes),
+        strippedColumns: columns.sort((a, b) => a.line - b.line || a.generated - b.generated),
+      }
+      program = yield* parseJs()
+    }
+  }
 
   const requests: ModuleRequest[] = []
   const edits: Edit[] = []

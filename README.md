@@ -90,21 +90,29 @@ File checks and replays resolve static relative imports such as `./bank`, `./ban
 | `join()` | Drain actors before a final assertion. Also called automatically when the model returns. |
 | `choose(label, values)`, `maybe(label)` | Explore a nonempty set of choices or both Boolean outcomes. |
 | `watch(readState)`, `step(label)`, `locals(vars)` | Record shared state changes, events, and actor-local values. A step does not yield. |
-| `assert(condition, message)`, `assume(condition)` | Fail a branch or discard an impossible one. |
+| `assert(condition, message)`, `assume(condition)`, `prune()` | Fail a branch, discard it on a false condition, or discard it unconditionally. |
+| `stateKey(() => [phase, count])` | Merge equivalent states at choices, steps, actor turns, and completion. |
+| `dedup(key)`, `visited(key)`, `stateKey(key)` | Mark an explicit checkpoint and prune duplicate visits. |
 | `exploreAsync(work, verdict, options?)` | Explore an async function’s Promise schedules. Return `null` from the verdict on success or a failure message. |
 
 ## Search and exit codes
 
-The default breadth-first search looks for a shortest failing decision path. The defaults allow 4,096 branches and 48 decisions per path. Change these with `--max-branches` and `--max-depth`. Use `--strategy dfs` for depth-first search, `--all --max-counterexamples 5` to collect up to five failures, or `--record-tree --json` for the decision tree.
+The default `--strategy iddfs` uses a bounded hybrid. It searches breadth first through six decisions, queues up to 512 continuations per layer, and follows deeper or overflow paths depth first. Use `--strategy bfs` when you need a globally shortest failure and can afford the frontier, or `--strategy dfs` for depth first throughout.
+
+The defaults allow 4,096 branches and 48 decisions per path. `--max-branches` also controls the schedule limit of each `exploreAsync` call. A per-call `{ maxBranches }` overrides that inner limit only. Use `--max-depth`, `--timeout-ms`, and Rust’s `--max-live-objects` to tune the other limits. Use `--all --max-counterexamples 5` to collect up to five failures or `--record-tree --json` for the decision tree.
+
+For a finite graph, register a pure reader such as `check.stateKey(() => [step, ones])`. Equal keys must imply identical future behavior. Include relevant locals, inputs, and loop positions, especially when several callers use the same helper. ForkCheck adds the instrumented call site, actor suspension sites, statuses and captured locals. Manual checkpoints use only the supplied key. Use plain acyclic data. A lossy key can hide real failures, so test a known bug before trusting the reduction. `metrics.statesVisited` counts distinct keys, and `metrics.dedupPruned` counts duplicate visits. A shorter path may reopen a state with more depth left. Replay bypasses deduplication.
 
 | Exit | Meaning |
 | --- | --- |
 | 0 | PASS within the model |
 | 1 | A counterexample was found |
-| 2 | TRUNCATED before a verdict |
+| 2 | TRUNCATED by a budget or VACUOUS because all paths were discarded by assumptions |
 | 3 | Invalid input, configuration, or execution error |
 
-Multiple files are checked in order. Errors take priority, then counterexamples, then truncation. A single `--json` result has a `status`. A batch adds `counts` and a `results` array with each file’s verdict. To replay a failure, use the complete `counterexamples[0].decisions` array. It includes the Promise schedule, which `branchPath` alone omits.
+Investigate `VACUOUS` before opting in to `--allow-vacuous`. Closing a finite cycle by deduplication alone can legitimately produce `PASS` with zero completions.
+
+Multiple files are checked in order. Errors take priority, then counterexamples, truncation, and vacuity. A single `--json` result has a `status`. A batch adds `counts` and a `results` array with each file’s verdict. To replay a failure, use the complete `counterexamples[0].decisions` array. It includes the Promise schedule, which `branchPath` alone omits.
 
 ## Use it from code
 
@@ -123,13 +131,13 @@ if (failure) await replayFile("model.ts", failure.decisions)
 
 ## Scope and limits
 
-ForkCheck runs pure JS and erasable TypeScript in a confined ForkScript VM. Keep the exported function synchronous. Use `exploreAsync` for real Promise scheduling and `spawn` with `yield` for explicit boundaries. Use plain objects in place of runtime enums or namespaces. There are no host I/O calls, dynamic module loading, or external npm runtime imports. Stub storage, time, and network effects with explicit state and choices. File imports must be acyclic. Source strings and browser checks have no filesystem resolver.
+ForkCheck runs pure JS and erasable TypeScript in a confined ForkScript VM. Keep the exported function synchronous. Use `exploreAsync` for real Promise scheduling and `spawn` with `yield` for explicit boundaries. Numeric and string enums work. Base class declarations can use private instance fields with literal initializers and direct field access. Use a WeakMap for more complex private state and plain objects for namespaces. There are no host I/O calls, dynamic module loading, or external npm runtime imports. Stub storage, time, and network effects with explicit state and choices. Relative modules may refer to each other through deferred reads, such as mutually recursive functions. Avoid reading cyclic exports during initialization. Source strings and browser checks have no filesystem resolver.
 
 A pass covers only the actors, faults, and boundaries you modeled. Check that some branches completed and that assumptions reflect the real system. Search is bounded and cannot establish unbounded liveness or fairness. A truncated search is inconclusive.
 
 ## Optional Rust runner
 
-The npm package includes the TypeScript VM. To use `--vm rust`, build the native runner separately from the root of this repository with Rust installed.
+The default `--vm auto` prefers the native runner and uses the bundled TypeScript VM when the runner is unavailable. Use `--vm ts` to force TypeScript or `--vm rust` to require Rust. To build locally, run these commands in the repository root.
 
 ```sh
 pnpm run build:rust
@@ -137,7 +145,9 @@ export FORKCHECK_RUST_RUNNER="$PWD/rust-runner/target/release/forkcheck-rust-run
 npx forkcheck scenario fencing-lock --variant fixed --vm rust
 ```
 
-The equivalent Cargo command is `cargo build --release --locked --manifest-path rust-runner/Cargo.toml`. ForkCheck checks `FORKCHECK_RUST_RUNNER` first, then the repository’s release binary, then `forkcheck-rust-runner` on `PATH`.
+The equivalent Cargo command is `cargo build --release --locked --manifest-path rust-runner/Cargo.toml`. ForkCheck checks `FORKCHECK_RUST_RUNNER` first, then the optional `@forkcheck/runner-<platform>-<arch>` package, bundled `bin/`, the repository’s release binary, and `forkcheck-rust-runner` on `PATH`.
+
+Run `pnpm run pack:runner` on each target to build its platform-specific npm tarball. To test both local tarballs, pass the main package and runner archives to `pnpm run test:packed` in that order.
 
 ## Development
 

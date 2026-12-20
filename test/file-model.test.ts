@@ -83,15 +83,29 @@ layer(ForkCheckNodeLayer)("file model modules", (it) => {
     }).pipe(Effect.scoped)
   )
 
-  it.effect("rejects a cycle on the closing edge, even with a .js alias for a .ts entry", () =>
+  it.effect("resolves recursive helpers and live export updates across a .js alias cycle", () =>
     Effect.gen(function* cycle() {
       const { write, engine } = yield* project
-      const a = yield* write("a.ts", 'import "./b"\nexport default function model() {}')
-      const b = yield* write("b.ts", 'const n = 1\nimport "./a.js"\nexport { n }')
-      const failure = yield* Effect.flip(engine.checkFile(a))
-      assert.instanceOf(failure, UnsupportedImportError)
-      assert.include(failure.message, "a.ts -> b.ts -> a.ts")
-      assert.deepStrictEqual(failure.location, { file: b, line: 2, column: 0 })
+      const a = yield* write(
+        "a.ts",
+        [
+          'import { second } from "./b"',
+          "export let visits = 0",
+          "export function first(n: number): number { visits++; return n === 0 ? 0 : 1 + second(n - 1) }",
+          'export default c => c.assert(first(3) === 3 && visits === 2, "cycle")',
+        ].join("\n")
+      )
+      yield* write(
+        "b.ts",
+        [
+          'import { first, visits } from "./a.js"',
+          "export function second(n: number): number { return visits > 0 ? (n === 0 ? 0 : 1 + first(n - 1)) : -1 }",
+        ].join("\n")
+      )
+      assert.strictEqual((yield* engine.checkFile(a)).status, "PASS")
+      yield* write("b.ts", 'import { visits } from "./a.js"\nexport const second = visits')
+      const early = yield* Effect.flip(engine.checkFile(a))
+      assert.include(early.message, "before initialization")
     }).pipe(Effect.scoped)
   )
 
