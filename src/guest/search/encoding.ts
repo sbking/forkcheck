@@ -1,17 +1,17 @@
 /** Encodes a guest value as a deterministic, type-tagged JSON tree (see `EncodedTree` on the host). */
-export function encodeValue(value: unknown, seen: Set<unknown> = new Set(), strict = false): Array<unknown> {
+export function encodeValue(value: unknown, seen: Set<unknown> = new Set(), invalid?: (message: string) => never): Array<unknown> {
   if (value === null) return ["null"]
   if (value === undefined) return ["undefined"]
   const kind = typeof value
   if (kind === "string" || kind === "boolean") return [kind, value]
   if (kind === "number") return ["number", Object.is(value, -0) ? "-0" : String(value)]
   if (kind === "bigint") return ["bigint", String(value)]
-  if (strict && (kind !== "object" || seen.has(value))) throw new Error("State keys must be acyclic data")
+  if (invalid && (kind !== "object" || seen.has(value))) return invalid("State keys must be acyclic data")
   if (kind !== "object") return ["opaque", kind]
   if (seen.has(value)) return ["opaque", "cycle"]
 
   seen.add(value)
-  const encodeChild = (item: unknown) => encodeValue(item, seen, strict)
+  const encodeChild = (item: unknown) => encodeValue(item, seen, invalid)
   let encoded: Array<unknown>
   if (Array.isArray(value)) {
     const entries: Array<unknown> = []
@@ -27,7 +27,7 @@ export function encodeValue(value: unknown, seen: Set<unknown> = new Set(), stri
     const record = value as Record<string, unknown> & { readonly constructor?: { readonly name?: string } }
     const proto: unknown = Object.getPrototypeOf(record)
     if (proto !== null && proto !== Object.prototype) {
-      if (strict) throw new Error("Use plain data for state keys")
+      if (invalid) return invalid("Use plain data for state keys")
       encoded = ["opaque", record.constructor?.name ?? "object"]
     } else {
       encoded = [
@@ -50,10 +50,10 @@ export function safeEncodeJson(value: unknown): string {
   }
 }
 
-export function prettyOptionValue(value: unknown): string {
+export function prettyOptionValue(value: unknown, encoded?: string): string {
   return typeof value === "boolean" || typeof value === "number" || typeof value === "string"
     ? String(value)
-    : safeEncodeJson(value)
+    : encoded ?? safeEncodeJson(value)
 }
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {

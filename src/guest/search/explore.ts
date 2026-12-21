@@ -173,27 +173,13 @@ function runExplore(config: ExploreConfig, loadModel: () => unknown, guard: Sear
       return(): void {},
       branch(request, k): void {
         metrics.value.continuationsCaptured++
-        const { kind, optionCount, replayCursor, depth, parentNodeId, statId, path } = request
+        const { kind, optionCount, replayCursor, depth, statId } = request
         if (replay !== null) {
           const next = replay[replayCursor]
           if (next === undefined || !Number.isSafeInteger(next) || next < 0 || next >= optionCount) {
             return guard.fatal(`Invalid replay decision at index ${replayCursor}: got ${next} for ${optionCount} options`)
           }
           resumeFork(k, optionCount, next)
-          return
-        }
-        if (depth >= config.maxDepth) {
-          addReason("maxDepth", config.maxDepth, "--max-depth")
-          countOutcome(statId, STAT_TRUNC, null)
-          addTreeNode({
-            parentId: parentNodeId,
-            kind: "truncated",
-            edgeLabel: "maxDepth",
-            label: "depth limit",
-            depth,
-            decisions: path,
-          })
-          k.abort()
           return
         }
         if (depth < prefix.length) {
@@ -232,7 +218,7 @@ function runExplore(config: ExploreConfig, loadModel: () => unknown, guard: Sear
         ? {
             visit: (key: string, session: Session) => {
               const depth = session.branchPath.length
-              if (depth < prefix.length) return
+              if (depth < prefix.length) return false
               const previous = visitedDepth.value[key]
               if (previous !== undefined && previous <= depth) {
                 metrics.value.dedupPruned++
@@ -245,10 +231,11 @@ function runExplore(config: ExploreConfig, loadModel: () => unknown, guard: Sear
                   depth,
                   decisions: session.decisions.slice(),
                 })
-                Search.prune()
+                return true
               }
               if (previous === undefined) metrics.value.statesVisited++
               visitedDepth.value[key] = depth
+              return false
             },
           }
         : {}),
@@ -267,6 +254,19 @@ function runExplore(config: ExploreConfig, loadModel: () => unknown, guard: Sear
         metrics.value.worldsForked += worlds
       },
       fork: (request, session) => {
+        if (replay === null && session.branchPath.length >= config.maxDepth) {
+          addReason("maxDepth", config.maxDepth, "--max-depth")
+          countOutcome(recordedId, STAT_TRUNC, null)
+          addTreeNode({
+            parentId: nodeId,
+            kind: "truncated",
+            edgeLabel: "maxDepth",
+            label: "depth limit",
+            depth: session.branchPath.length,
+            decisions: config.recordTree ? session.decisions.slice() : [],
+          })
+          return null
+        }
         // Direct replay has already dispatched exactly one async leaf. Its recorded
         // ordinal identifies the prefix but is not an index into that single result.
         const chosen = replay !== null && request.kind === "async"
@@ -276,9 +276,7 @@ function runExplore(config: ExploreConfig, loadModel: () => unknown, guard: Sear
           optionCount: request.optionCount,
           replayCursor: session.decisions.length,
           depth: session.branchPath.length,
-          parentNodeId: nodeId,
           statId: recordedId,
-          path: config.recordTree ? session.decisions.slice() : [],
         })
         statId = statChild(statId, chosen)
         if (statId >= 0) recordedId = statId
@@ -406,7 +404,7 @@ function runExplore(config: ExploreConfig, loadModel: () => unknown, guard: Sear
   if (stopped.value && queue.value.length > 0) skippedAfterStop()
 
   if (replay !== null && failures.value.length === 0 && reasons.value.length === 0) {
-    throw new Error("Replay completed without reproducing an assertion failure")
+    return guard.fatal("Replay completed without reproducing an assertion failure")
   }
 
   const rows = stats.value

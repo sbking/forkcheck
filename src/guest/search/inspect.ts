@@ -57,7 +57,7 @@ function runInspectPath(config: InspectConfig, loadModel: () => unknown, guard: 
             "truncated",
             `Reached maxDepth=${config.maxDepth} (raise maxDepth or --max-depth) along this branch.`,
           )
-          Search.prune()
+          return null
         }
         const chosen = guard.pathIndex(config.branchPath, depth, request)
         const snapshotBefore = session.snapshot()
@@ -82,6 +82,6 @@ function runInspectPath(config: InspectConfig, loadModel: () => unknown, guard: 
     })
   })
 
-  if (result.value === null) throw new Error("inspectPath finished without an outcome")
+  if (result.value === null) return guard.fatal("inspectPath finished without an outcome")
   return JSON.parse(result.value)
 }

@@ -83,11 +83,11 @@ function runExpandPrefix(config: ExpandConfig, loadModel: () => unknown, guard: 
             childrenCount: request.optionCount,
             message: `Reached maxDepth=${config.maxDepth} (raise maxDepth or --max-depth)`,
           })
-          Search.prune()
+          return null
         }
         if (depth >= prefix.length) {
           upsert(branchPath, { kind: request.kind, prompt: request.prompt, childrenCount: request.optionCount })
-          if (depth > prefix.length && order.value.length >= config.maxNodes) Search.prune()
+          if (depth > prefix.length && order.value.length >= config.maxNodes) return null
           upsert(branchPath, { expanded: true })
           for (const option of request.describe()) {
             upsert([...branchPath, option.index], {
@@ -103,9 +103,7 @@ function runExpandPrefix(config: ExpandConfig, loadModel: () => unknown, guard: 
           optionCount: request.optionCount,
           replayCursor: 0,
           depth,
-          parentNodeId: -1,
           statId: -1,
-          path: [],
         })
       },
       fail: (message, session) => leaf(session, { kind: "fail", message }),

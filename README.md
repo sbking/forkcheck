@@ -140,7 +140,9 @@ The defaults allow 4,096 branches and 48 decisions per path. `--max-branches` al
 
 The two VMs count live objects differently. Large runs can hit a VM resource limit before exhausting their search budget. The diagnostic names the affected limit.
 
-For a finite graph, register a pure reader such as `check.stateKey(() => [step, ones])`. Equal keys must imply identical future behavior. Include relevant locals, inputs, and loop positions, especially when several callers use the same helper. ForkCheck adds the instrumented call site, actor suspension sites, statuses, daemon flags, captured locals and random cursor. Unknown call sites skip automatic reduction. Register the reader once. Manual checkpoints use only the supplied key. Use plain acyclic data. A lossy key can hide real failures, so test a known bug before trusting the reduction. `metrics.statesVisited` counts distinct keys, and `metrics.dedupPruned` counts duplicate visits. A shorter path may reopen a state with more depth left. Replay bypasses deduplication.
+For a finite graph, register a pure reader such as `check.stateKey(() => [step, ones])`. Equal keys must imply identical future behavior. Include relevant locals, inputs, and loop positions, especially when several callers use the same helper. ForkCheck adds the instrumented call site, actor suspension sites, statuses, daemon flags, captured locals and random cursor. ForkCheck skips automatic reduction at unknown call sites and inside wait predicates, projections, watchers and async verdicts. Register the reader once. Manual checkpoints use only the supplied key. Use plain acyclic data. A lossy key can hide real failures, so test a known bug before trusting the reduction. `metrics.statesVisited` counts distinct keys, and `metrics.dedupPruned` counts duplicate visits. A shorter path may reopen a state with more depth left. Replay bypasses deduplication.
+
+A failed assertion or prune ends the branch even if a `finally` block returns. Invalid API calls stop the search with exit code 3 even if the model catches the error. You can still catch ordinary JavaScript exceptions and rejected I/O.
 
 | Exit | Meaning |
 | --- | --- |

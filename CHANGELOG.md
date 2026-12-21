@@ -2,6 +2,9 @@
 
 ## 0.2 (unreleased)
 
+- Automatic state reduction waits for predicate scans, projections, watchers and async verdicts to finish. A checkpoint in one predicate can no longer hide another actor becoming runnable or a deadlock.
+- Returning from `finally` preserves failures, pruning and depth limits. Catching an invalid API call, including one in async work, still ends the search with a diagnostic.
+
 - State reduction now distinguishes the enclosing join when rechecking parked actors. Invalid paths and unsettled async schedules stop the search even if the model catches the error. Ordinary Promise rejections remain catchable on their own branch.
 
 ### Migrating from 0.1

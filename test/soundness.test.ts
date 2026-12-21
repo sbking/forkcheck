@@ -1,0 +1,229 @@
+import { Effect } from "effect"
+import { assert, describe, expect, it } from "vitest"
+
+import { checkSource, replay } from "../src/index.ts"
+import { ForkCheckNodeLayer } from "../src/node.ts"
+import { ForkCheckEngine } from "../src/services/fork-check-engine.ts"
+
+const vms = process.env.FORKCHECK_REQUIRE_RUST === "1" ? (["ts", "rust"] as const) : (["ts"] as const)
+const model = (body: string) => `export default c => { ${body} }`
+const failed = model('try { c.assert(false, "bug") } finally { return }')
+const scan = model(`
+  let go = false
+  c.stateKey(() => go)
+  c.spawn("a", () => {
+    c.waitUntil(() => go && c.maybe("wake"))
+    c.assert(false, "awake")
+  }, { daemon: true })
+  c.spawn("b", () => c.waitUntil(() => { c.step("poll"); return false }), { daemon: true })
+  c.join()
+  go = true
+`)
+const deadlock = model(`
+  let go = false
+  c.stateKey(() => go)
+  c.spawn("a", () => c.waitUntil(() => go && !c.maybe("sleep")))
+  c.spawn("b", () => {
+    go = true
+    c.waitUntil(() => { c.step("poll"); return false })
+  }, { daemon: true })
+`)
+
+for (const vm of vms) {
+  describe(`branch soundness on ${vm}`, () => {
+    for (const strategy of ["bfs", "dfs", "hybrid"] as const) {
+      for (const [source, message] of [
+        [scan, "awake"],
+        [deadlock, "Deadlock"],
+      ] as const) {
+        it(`${strategy} preserves ${message} across a second predicate's checkpoint`, async () => {
+          const run = await checkSource(source, { vm, strategy })
+          const [failure] = run.counterexamples
+          assert.isDefined(failure)
+          assert.include(failure.message, message)
+          assert.deepEqual((await replay(source, failure.decisions, { vm })).counterexamples, [failure])
+        })
+      }
+    }
+
+    it("excludes provisional projection and verdict callbacks from automatic reduction", async () => {
+      const source = model(`
+        c.stateKey(() => { c.step("reading"); return 0 })
+        c.exploreAsync(async () => Promise.race([c.io("a", () => 0), c.io("b", () => 1)]),
+          n => { c.step("checking"); return n ? "lost" : null })
+      `)
+      const result = await checkSource(source, { vm })
+      assert.equal(result.counterexamples[0]?.message, "lost")
+    })
+
+    for (const action of ["c.assume(false)", "c.prune()"]) {
+      it(`a finally return cannot revive ${action}`, async () => {
+        const run = await checkSource(model(`try { ${action} } finally { return }`), { vm, recordTree: true })
+        assert.equal(run.status, "VACUOUS")
+        assert.equal(run.metrics.completed, 0)
+        assert.equal(run.metrics.assumptionsPruned, 1)
+        assert.deepEqual(
+          run.tree?.map((n) => n.kind),
+          ["root", "pruned"]
+        )
+      })
+    }
+
+    it("records a suppressed assertion exactly once in every driver", async () => {
+      const run = await checkSource(failed, { vm, recordTree: true, findAll: true })
+      assert.equal(run.status, "COUNTEREXAMPLE")
+      assert.equal(run.metrics.completed, 0)
+      assert.deepEqual(
+        run.tree?.map((n) => n.kind),
+        ["root", "fail"]
+      )
+      expect(run.prefixStats[""]).toMatchObject({ pass: 0, fail: 1, pruned: 0 })
+      const replayed = await replay(failed, [], { vm })
+      assert.deepEqual(replayed.counterexamples, run.counterexamples)
+      assert.equal(replayed.metrics.completed, 0)
+      const [inspect, expand, probe] = await Effect.runPromise(
+        ForkCheckEngine.use((engine) =>
+          Effect.all([
+            engine.inspectPath(failed, [], { vm }),
+            engine.expandPrefix(failed, [], { vm }),
+            engine.probePrefix(failed, [], { vm }),
+          ])
+        ).pipe(Effect.provide(ForkCheckNodeLayer))
+      )
+      expect(inspect.data.terminal).toMatchObject({ kind: "fail", message: "bug" })
+      expect(expand.nodes).toMatchObject([{ kind: "fail", message: "bug" }])
+      expect(probe).toMatchObject({ status: "COUNTEREXAMPLE", metrics: { completed: 0 } })
+    })
+
+    it("keeps manual and automatic duplicate prunes terminal", async () => {
+      for (const body of [
+        "c.dedup(0); try { c.dedup(0) } finally { return }",
+        'c.stateKey(() => 0); try { for(let i=0;i<2;i++) c.step("repeat") } finally { return }',
+      ]) {
+        const result = await checkSource(model(body), { vm })
+        assert.equal(result.metrics.completed, 0)
+        assert.equal(result.metrics.dedupPruned, 1)
+        assert.equal(result.metrics.assumptionsPruned, 0)
+      }
+    })
+
+    it("cannot fork or replace a recorded failure from cleanup, even in an actor", async () => {
+      for (const body of [
+        'try { c.assert(false, "bug") } finally { c.maybe("after") }',
+        'c.spawn("a", () => { try { c.assert(false, "bug") } finally { return } }); c.join(); c.maybe("after")',
+        'try { c.assert(false, "bug") } finally { c.prune() }',
+      ]) {
+        const result = await checkSource(model(body), { vm, findAll: true })
+        assert.equal(result.metrics.completed, 0)
+        assert.equal(result.metrics.assumptionsPruned, 0)
+        assert.equal(result.metrics.choiceForks, 0)
+        expect(result.counterexamples).toMatchObject([{ message: "bug", decisions: [], trace: [{ kind: "assert" }] }])
+      }
+    })
+
+    it("does not resume truncated decisions from a finally block", async () => {
+      const result = await checkSource(model('c.maybe("a"); try { c.maybe("b") } finally { return }'), {
+        vm,
+        maxDepth: 1,
+      })
+      assert.equal(result.status, "TRUNCATED")
+      assert.equal(result.metrics.completed, 0)
+    })
+
+    for (const verdict of ['async () => "bug"', "() => 1", "() => ({})", "() => undefined"]) {
+      it(`rejects a caught invalid verdict ${verdict}`, async () => {
+        const source = model(`try { c.exploreAsync(async () => 1, ${verdict}) } catch {} finally { return }`)
+        await expect(checkSource(source, { vm })).rejects.toThrow(/string or null/)
+        await expect(replay(source, [0, 0], { vm })).rejects.toThrow(/string or null/)
+      })
+    }
+
+    for (const call of [
+      'assert(false, "bug")',
+      'maybe("fork")',
+      'step("step")',
+      'choose("pick", [1])',
+      'spawn("a", () => {})',
+      "join()",
+      "assume(false)",
+      "prune()",
+      "stateKey(() => 1)",
+      "dedup(1)",
+      "waitUntil(() => true)",
+      "yield()",
+      "locals({})",
+      "watch(() => 1)",
+      "exploreAsync(async () => 1, () => null)",
+    ]) {
+      it(`cannot swallow ${call} in async work`, async () => {
+        for (const body of [`c.${call}`, `try { c.${call} } catch {}`]) {
+          const source = model(`try { c.exploreAsync(async () => { await null; ${body} }, () => null) } catch {}`)
+          await expect(checkSource(source, { vm })).rejects.toThrow(/Only check.io/)
+        }
+      })
+    }
+
+    for (const [call, error] of [
+      ["c.maybe(0)", /label/],
+      ['c.choose("a", [])', /at least one/],
+      ["c.spawn(1, () => {})", /actor/],
+      ['c.spawn("a", 0)', /body/],
+      ['c.spawn("a", () => {}, {daemon: 1})', /daemon/],
+      ["c.watch(1)", /watch/],
+      ["c.waitUntil(1)", /waitUntil/],
+      ["c.yield()", /yield/],
+      ["c.locals({})", /locals/],
+      ["c.stateKey(1)", /function/],
+      ['c.stateKey(() => () => 1); c.step("x")', /acyclic/],
+      ["c.dedup({ get self() { return this } })", /acyclic/],
+      ["c.dedup(new Date())", /plain data/],
+      ['c.io("test", () => 1)', /inside exploreAsync/],
+      ['c.exploreAsync(async () => c.io("", () => 1), () => null)', /nonempty/],
+      ["c.exploreAsync(async () => 1, null)", /verdict/],
+      ["c.exploreAsync(async () => 1, () => null, null)", /options/],
+      ["c.exploreAsync(() => 1, () => null)", /Promise/],
+      ["c.exploreAsync(() => ({ then() {} }), () => null)", /Promise/],
+      ["c.exploreAsync(async () => 1, () => null, {maxBranches: null})", /maxBranches/],
+      ['c.spawn("a", () => { try { c.join() } catch {} }); c.join()', /top-level/],
+    ] as const) {
+      it(`cannot suppress invalid call ${call}`, async () => {
+        const source = model(`try { ${call} } catch {} finally { return }`)
+        await expect(checkSource(source, { vm })).rejects.toThrow(error)
+      })
+    }
+
+    it("keeps a failure when a terminal watcher tries to re-enter the API", async () => {
+      const source = model('c.watch(() => c.maybe("after")); c.assert(false, "bug")')
+      const result = await checkSource(source, { vm, findAll: true })
+      expect(result.counterexamples).toMatchObject([{ message: "bug", decisions: [] }])
+      assert.equal(result.metrics.choiceForks, 0)
+      assert.equal(result.metrics.completed, 0)
+    })
+
+    it("retains an invalid API call caught in one competing arrival", async () => {
+      const source = model(`
+        try {
+          c.exploreAsync(async () => {
+            let first = true
+            await Promise.all([c.io("one", () => { first = false }), c.io("two", () => {
+              if (first) { try { c.step("forbidden") } catch {} }
+            })])
+          }, () => null)
+        } catch {}
+      `)
+      await expect(checkSource(source, { vm })).rejects.toThrow(/Only check.io/)
+    })
+
+    it("preserves ordinary exceptions and io rejection identity", async () => {
+      const source = model(`
+        let caught = 0
+        try { c.exploreAsync(async () => 1, () => { throw "guest" }) }
+        catch (e) { if (e === "guest") caught++ }
+        try { c.exploreAsync(async () => await c.io("read", () => { throw "offline" }), () => null) }
+        catch (e) { if (e === "offline") caught++ }
+        c.assert(caught === 2, "lost exception")
+      `)
+      assert.equal((await checkSource(source, { vm })).status, "PASS")
+    })
+  })
+}

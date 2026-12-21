@@ -14,9 +14,7 @@ export interface BranchRequest {
   readonly optionCount: number
   readonly replayCursor: number
   readonly depth: number
-  readonly parentNodeId: number
   readonly statId: number
-  readonly path: Array<number>
 }
 
 /**
@@ -87,8 +85,8 @@ export interface Session {
 export interface SessionHooks {
   /** Whether to record trace events and watched-state snapshots. */
   readonly observe: boolean
-  /** Picks the option to take at a fork with more than one; may abort the branch instead. */
-  readonly fork: (request: ForkRequest, session: Session) => number
+  /** Returns a decision, or null after recording a bound. Only the kernel unwinds a branch. */
+  readonly fork: (request: ForkRequest, session: Session) => number | null
   /** Called after a fork's decision and trace event are recorded. */
   readonly forked?: (kind: ForkKind, edgeLabel: string, label: string, session: Session) => void
   /** In replay, the async schedule to drive `exploreAsync` with instead of exploring every interleaving. */
@@ -97,7 +95,8 @@ export interface SessionHooks {
   readonly microtaskOrder?: "fifo" | "adversarial" | undefined
   readonly maxBranches: number
   readonly asyncTruncated?: (limit: number, overridden: boolean) => void
-  readonly visit?: (key: string, session: Session) => void
+  /** True if the driver recorded a duplicate-state prune. */
+  readonly visit?: (key: string, session: Session) => boolean
   /**
    * `exploreAsync`'s microtask scheduler captured `captured` continuations (one per schedule point it reached), resumed
    * `resumed` of them, and forked `worlds` copy-on-write worlds (resumes at schedule points with more than one ready
