@@ -116,6 +116,48 @@ layer(TypeScriptStripper.layer)("TypeScriptStripper", (it) => {
     })
   )
 
+  it.effect("erases ambient namespaces and modules without adding runtime exports", () =>
+    Effect.gen(function* ambientDeclarations() {
+      const stripper = yield* TypeScriptStripper
+      for (const declaration of [
+        "declare namespace Foo { type T = number }",
+        "export declare namespace Foo { const x: number }",
+        "declare /* type only */ namespace Foo { interface X {} }",
+        "declare module Foo { export type T = number }",
+        'declare module "foo" { export type T = number }',
+      ]) {
+        const factory = yield* stripper.modelFactory(`${declaration}\nexport default function model() { return 42 }`)
+        assert.strictEqual(factory.entryName, "model", declaration)
+        assert.notInclude(factory.source, "Foo", declaration)
+        assert.notInclude(factory.source, "module", declaration)
+      }
+    })
+  )
+
+  it.effect("rejects runtime namespaces and modules even after an unrelated declare token", () =>
+    Effect.gen(function* runtimeDeclarations() {
+      const stripper = yield* TypeScriptStripper
+      for (const prefix of [
+        "",
+        "export ",
+        "const declare = 1; ",
+        "const declare = 1; declare; ",
+        "const declare = 1; declare\n",
+        "let declare /* newline\n */ ",
+        "const x = 'declare'; ",
+        "/* declare */ ",
+        "declare namespace Ambient { type T = number }\n",
+      ]) {
+        for (const keyword of ["namespace", "module"]) {
+          const source = `${prefix}${keyword} Foo { export const x = 1 }\nexport default () => 1`
+          const error = yield* failureOf(stripper.modelFactory(source))
+          assert.strictEqual(error._tag, "ModelSyntaxError", source)
+          assert.include(error.message, `TypeScript ${keyword} declarations generate runtime code`, source)
+        }
+      }
+    })
+  )
+
   it.effect("requires a default export or export function model", () =>
     Effect.gen(function* requiresADefaultExport() {
       const stripper = yield* TypeScriptStripper

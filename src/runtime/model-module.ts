@@ -129,10 +129,15 @@ const checkErasable = (source: string, file?: string): ModelSyntaxError | undefi
 
   const tokens = tokenizer(source, { ecmaVersion: "latest", locations: true, allowHashBang: true })
 
+  // Comments may separate a modifier from its declaration. A line break
+  // can instead end a statement whose last identifier happens to be declare.
+  let declareLine: number | undefined
   for (const token of tokens) {
     const keyword = source.slice(token.start, token.end)
+    const ambient = declareLine !== undefined && declareLine === token.loc?.start.line
+    declareLine = token.type.label === "name" && keyword === "declare" ? token.loc?.end.line : undefined
 
-    if (token.type.label !== "name" || !["namespace", "module"].includes(keyword)) {
+    if (ambient || token.type.label !== "name" || !["namespace", "module"].includes(keyword)) {
       continue
     }
 
