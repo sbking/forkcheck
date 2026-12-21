@@ -300,9 +300,14 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
       assert.strictEqual(counterexample.exitCode, 1, counterexample.stderr)
       assert.include(counterexample.stdout, "3 files · 1 passed · 1 with counterexamples · 1 truncated · 0 errors")
       assert.include(counterexample.stdout, "--replay ''")
-      const mixed = yield* runCli([invalid, failure, pass, cut, ...bound, "--json"])
+      const files = [invalid, failure, pass, cut, ...bound, "--json"]
+      const mixed = yield* runCli([...files, "--vm", "ts"])
       assert.strictEqual(mixed.exitCode, 3, mixed.stderr)
       assert.strictEqual(mixed.stderr, "")
+
+      const fallback = yield* runCli(files, { FORKCHECK_RUST_RUNNER: path.join(dir, "missing-runner") })
+      assert.strictEqual(fallback.exitCode, 3)
+      assert.strictEqual(fallback.stderr, "Rust runner unavailable. Using the TypeScript VM.\n")
 
       const batch = yield* Schema.decodeEffect(
         Schema.fromJsonString(

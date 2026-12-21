@@ -178,7 +178,7 @@ A pass covers only the actors, faults, and boundaries you modeled. Check that as
 
 ## Optional Rust runner
 
-The default `--vm auto` prefers the native runner. It announces a fallback to TypeScript if discovery or launch fails. Errors after launch surface directly. Text and JSON results identify the VM used. Use `--vm ts` to force TypeScript or `--vm rust` to require Rust. To build locally, run these commands in the repository root.
+The default `--vm auto` prefers the native runner. It announces a fallback to TypeScript if discovery or launch fails. Errors after launch surface directly. Text and JSON results identify the VM used. Use `--vm ts` to force TypeScript or `--vm rust` to require Rust. To build locally, first check out the sibling repository described under [Development](#development), then run these commands in the repository root.
 
 ```sh
 pnpm run build:rust
@@ -192,7 +192,7 @@ Run `pnpm run pack:runner` on each target to build its platform-specific npm tar
 
 ## Development
 
-This integration uses a sibling `../forkscript` checkout at `1aed9895ab0f6227c7281b8f34a8eea82bc9eb7c` for the bundled TS VM and the native crate. Build that checkout with Bun before installing ForkCheck. Use the pnpm version pinned in `package.json`. Packed consumers need only the resulting package and, optionally, the native runner.
+Check out [ForkScript 0.2.0](https://github.com/sbking/forkscript/commit/661f776aaba2cec6776898b1d0be5b6a3d15962e) beside ForkCheck as `../forkscript`. Build it with Bun before installing ForkCheck with the pnpm version in `package.json`. The workspace overrides the exact ForkScript development dependency with that checkout. Cargo uses its matching crate. The published CLI bundles the TypeScript VM, so consumers need no sibling checkout.
 
 ```sh
 (cd ../forkscript && bun install --frozen-lockfile && bun run build)

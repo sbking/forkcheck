@@ -1,2 +1,6 @@
-minimumReleaseAgeExclude:
-  - forkscript@0.2.0-alpha.1
+# Use the same source as the native runner while bundling the TypeScript VM.
+overrides:
+  forkscript@0.2.0: file:../forkscript
+# Source builds test the local binary. The published manifest still offers all five runners.
+ignoredOptionalDependencies:
+  - "@forkcheck/runner-*"

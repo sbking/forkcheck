@@ -181,6 +181,9 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+overrides:
+  forkscript@0.2.0: file:../forkscript
+
 importers:
 
   .:
@@ -1163,6 +1166,9 @@ packages:
         optional: true
       utf-8-validate:
         optional: true
+
+ignoredOptionalDependencies:
+  - '@forkcheck/runner-*'
 
 snapshots:
 

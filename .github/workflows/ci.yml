@@ -17,19 +17,46 @@ jobs:
       matrix:
         node: [22, 24, 26]
 
+    defaults:
+      run:
+        working-directory: forkcheck
     steps:
       - uses: actions/checkout@v7
         with:
+          path: forkcheck
           persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: sbking/forkscript
+          ref: 661f776aaba2cec6776898b1d0be5b6a3d15962e
+          path: forkscript
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Build the sibling VM before pnpm copies it
+        working-directory: forkscript
+        run: bun install --frozen-lockfile && bun run build
       - uses: pnpm/setup@v3
         with:
+          working-directory: forkcheck
           runtime: node@${{ matrix.node }}
           require-lockfile: true
           cache: true
-      - name: Check formatting, lint, types, guest bundle, build and tests
-        run: pnpm run check
-      - name: Install and exercise the packed package
-        run: pnpm run test:packed
-      - name: Build the native runner and compare both VMs
+      - name: Build and test the native runner
         if: matrix.node == 26
-        run: pnpm run test:rust
+        run: |
+          pnpm run build:rust
+          cd rust-runner && cargo test --locked
+      - name: Check formatting, lint, types, guest bundle, build and tests
+        env:
+          FORKCHECK_REQUIRE_RUST: ${{ matrix.node == 26 && '1' || '0' }}
+        run: pnpm run check
+      - name: Install and exercise the packed package without a runner
+        run: pnpm run test:packed
+      - name: Exercise the packed CLI with the native runner
+        if: matrix.node == 26
+        run: |
+          pnpm pack
+          pnpm run pack:runner
+          pnpm run test:packed forkcheck-[0-9]*.tgz forkcheck-runner-linux-x64-*.tgz

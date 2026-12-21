@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.2 (unreleased)
+## 0.2.0 - 2026-12-20
 
+- Models can use `declare namespace`, `export declare namespace` and `declare module` for types. Runtime namespaces and modules still produce a syntax error.
 - Automatic state keys preserve the order of parked predicates. Failed watcher diagnostics and unsupported continuation captures stop the search even if the model catches the exception. Async work must return a genuine Promise.
 
 - Automatic state reduction waits for predicate scans, projections, watchers and async verdicts to finish. A checkpoint in one predicate can no longer hide another actor becoming runnable or a deadlock.

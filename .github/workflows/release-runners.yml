@@ -1,0 +1,53 @@
+name: Pack native runners
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    name: Pack ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, target: darwin-arm64 }
+          - { os: macos-15-intel, target: darwin-x64 }
+          - { os: ubuntu-24.04, target: linux-x64 }
+          - { os: ubuntu-24.04-arm, target: linux-arm64 }
+          - { os: windows-2025, target: win32-x64 }
+    defaults:
+      run:
+        working-directory: forkcheck
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: forkcheck
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: sbking/forkscript
+          ref: 661f776aaba2cec6776898b1d0be5b6a3d15962e
+          path: forkscript
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check release tag
+        if: github.ref_type == 'tag'
+        run: node -e "if (process.env.GITHUB_REF_NAME !== 'v' + require('./package.json').version) throw Error('Tag and package version differ')"
+      - name: Build and pack on the target platform
+        run: node scripts/pack-runner.ts ${{ matrix.target }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: forkcheck-runner-${{ matrix.target }}
+          path: forkcheck/forkcheck-runner-${{ matrix.target }}-*.tgz
+          if-no-files-found: error
+          compression-level: 0

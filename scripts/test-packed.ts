@@ -1,6 +1,15 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
-import { copyFileSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
@@ -40,8 +49,8 @@ try {
       "--no-audit",
       "--no-fund",
       archive,
-      ...(runner ? [resolve(runner)] : []),
-      `typescript@${manifest.devDependencies.typescript}`,
+      // Keep the fallback test independent of any runners already on npm.
+      ...(runner ? [resolve(runner)] : ["--omit=optional"]),
     ],
     {
       cwd: dir,
@@ -49,6 +58,13 @@ try {
     }
   )
   assert.equal(lstatSync(file("node_modules/forkcheck")).isSymbolicLink(), false)
+  const packed = JSON.parse(read("node_modules/forkcheck/package.json")) as typeof manifest
+  assert.equal(packed.version, manifest.version)
+  assert.equal(packed.devDependencies.forkscript, manifest.devDependencies.forkscript)
+  assert.ok(!JSON.stringify(packed).includes("file:"))
+  assert.equal(existsSync(file("node_modules/forkscript")), false)
+  const target = `${process.platform}-${process.arch}`
+  assert.equal(existsSync(file(`node_modules/@forkcheck/runner-${target}`)), Boolean(runner))
   assert.equal(statSync(bin).mode & 0o777, 0o755)
   assert.ok(read("node_modules/forkcheck/dist/cli.js").startsWith("#!/usr/bin/env node\n"))
   const notices = read("node_modules/forkcheck/dist/THIRD-PARTY-NOTICES.txt")
@@ -109,7 +125,9 @@ try {
   copyFileSync(new URL("../test/packed/consumer.ts", import.meta.url), file("consumer.ts"))
   const opts = { cwd: dir, stdio: "inherit" } as const
   execFileSync(
-    file("node_modules/.bin/tsc"),
+    // TypeScript itself uses optional platform packages. Run the pinned compiler
+    // from the build checkout against the isolated consumer's declarations.
+    resolve("node_modules/.bin/tsc"),
     [
       "--noEmit",
       "--strict",
