@@ -271,13 +271,13 @@ function runExplore(config: ExploreConfig, loadModel: () => unknown, guard: Sear
         // ordinal identifies the prefix but is not an index into that single result.
         const chosen = replay !== null && request.kind === "async"
           ? replay[session.decisions.length] as number
-          : Search.branch({
-          kind: request.kind,
-          optionCount: request.optionCount,
-          replayCursor: session.decisions.length,
-          depth: session.branchPath.length,
-          statId: recordedId,
-        })
+          : guard.perform(Search.branch, {
+              kind: request.kind,
+              optionCount: request.optionCount,
+              replayCursor: session.decisions.length,
+              depth: session.branchPath.length,
+              statId: recordedId,
+            })
         statId = statChild(statId, chosen)
         if (statId >= 0) recordedId = statId
         return chosen

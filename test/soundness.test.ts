@@ -19,6 +19,23 @@ const scan = model(`
   c.join()
   go = true
 `)
+const parked = model(`
+  let go = false
+  c.stateKey(() => go)
+  c.spawn("a", () => {
+    c.waitUntil(() => go && Math.random() < 0.5)
+    c.assert(false, "awake")
+  }, { daemon: true })
+  c.spawn("b", () => c.waitUntil(() => go && Math.random() < 0.1), { daemon: true })
+  c.join()
+  go = true
+  c.step("kick")
+`)
+const conversion = model(`
+  let n = 0
+  try { n = Number({ valueOf() { return c.maybe("pick") ? 1 : 0 } }) } catch {}
+  c.assert(n === 0, "one")
+`)
 const deadlock = model(`
   let go = false
   c.stateKey(() => go)
@@ -32,6 +49,38 @@ const deadlock = model(`
 for (const vm of vms) {
   describe(`branch soundness on ${vm}`, () => {
     for (const strategy of ["bfs", "dfs", "hybrid"] as const) {
+      it(`${strategy} preserves parked queue order across a random predicate scan`, async () => {
+        const run = await checkSource(parked, { vm, strategy })
+        expect(run.counterexamples).toMatchObject([{ message: "awake", decisions: [1] }])
+        assert.deepEqual((await replay(parked, [1], { vm })).counterexamples, run.counterexamples)
+      })
+
+      for (const sibling of [false, true]) {
+        it(`${strategy} reports a watcher with a throwing message getter (sibling=${sibling})`, async () => {
+          const source = model(`
+            ${sibling ? 'if (!c.maybe("fail")) return' : ""}
+            c.watch(() => {
+              const e = new Error()
+              Object.defineProperty(e, "message", { get() { throw 1 } })
+              throw e
+            })
+            c.assert(false, "bug")
+          `)
+          await expect(checkSource(source, { vm, strategy })).rejects.toThrow(/Unable to record assertion failure/)
+        })
+      }
+
+      it(`${strategy} cannot swallow an unsupported choice capture in valueOf`, async () => {
+        const run = checkSource(conversion, { vm, strategy })
+        if (vm === "rust") {
+          await expect(run).rejects.toThrow(/cannot cross a native call boundary/)
+        } else {
+          const result = await run
+          expect(result.counterexamples).toMatchObject([{ message: "one", decisions: [1] }])
+          assert.deepEqual((await replay(conversion, [1], { vm })).counterexamples, result.counterexamples)
+        }
+      })
+
       for (const [source, message] of [
         [scan, "awake"],
         [deadlock, "Deadlock"],
@@ -45,6 +94,45 @@ for (const vm of vms) {
         })
       }
     }
+
+    it("rejects a forged Promise without reading its tag getter", async () => {
+      const source = model(`
+        const fake = Object.create(Promise.prototype)
+        Object.defineProperty(fake, Symbol.toStringTag, { get() { throw Error("read tag") } })
+        c.exploreAsync(() => fake, () => null)
+      `)
+      await expect(checkSource(source, { vm })).rejects.toThrow(/must return a Promise/)
+    })
+
+    it("reports a watcher whose thrown value cannot be coerced to a string", async () => {
+      const source = model(`
+        c.watch(() => { throw { toString() { throw 1 } } })
+        try { c.assert(false, "bug") } catch {} finally { return }
+      `)
+      await expect(checkSource(source, { vm })).rejects.toThrow(/Unable to record assertion failure/)
+    })
+
+    it("guards captures when scheduling and suspending actors inside a conversion", async () => {
+      for (const body of [
+        'c.spawn("a", () => {}); c.spawn("b", () => {}); try { Number({ valueOf() { c.join() } }) } catch {}',
+        'c.spawn("a", () => { try { Number({ valueOf() { c.yield() } }) } catch {} })',
+      ]) {
+        const run = checkSource(model(body), { vm })
+        if (vm === "rust") await expect(run).rejects.toThrow(/cannot cross a native call boundary/)
+        else assert.equal((await run).status, "PASS")
+      }
+    })
+
+    it("leaves ordinary throws after a resumed choice catchable", async () => {
+      const source = model(`
+        const token = {}
+        try { if (c.maybe("throw")) throw token }
+        catch (e) { c.assert(e === token, "lost identity") }
+      `)
+      const result = await checkSource(source, { vm })
+      assert.equal(result.status, "PASS")
+      assert.equal(result.metrics.completed, 2)
+    })
 
     it("excludes provisional projection and verdict callbacks from automatic reduction", async () => {
       const source = model(`
@@ -181,6 +269,7 @@ for (const vm of vms) {
       ['c.exploreAsync(async () => c.io("", () => 1), () => null)', /nonempty/],
       ["c.exploreAsync(async () => 1, null)", /verdict/],
       ["c.exploreAsync(async () => 1, () => null, null)", /options/],
+      ["c.exploreAsync(() => Object.create(Promise.prototype), () => null)", /must return a Promise/],
       ["c.exploreAsync(() => 1, () => null)", /Promise/],
       ["c.exploreAsync(() => ({ then() {} }), () => null)", /Promise/],
       ["c.exploreAsync(async () => 1, () => null, {maxBranches: null})", /maxBranches/],

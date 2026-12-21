@@ -98,7 +98,7 @@ function runExpandPrefix(config: ExpandConfig, loadModel: () => unknown, guard: 
             })
           }
         }
-        return Search.branch({
+        return guard.perform(Search.branch, {
           kind: request.kind,
           optionCount: request.optionCount,
           replayCursor: 0,

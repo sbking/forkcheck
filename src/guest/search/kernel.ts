@@ -25,7 +25,18 @@ import type {
 
 declare const Fx: FxGlobal
 
+// Both message access and string coercion can execute untrusted guest code.
+function safeFormatError(error: unknown, fallback: string): string {
+  try {
+    const message = error instanceof Error ? error.message : String(error)
+    return typeof message === "string" && message ? message : fallback
+  } catch {
+    return fallback
+  }
+}
+
 export interface SearchGuard {
+  readonly perform: <Args extends unknown[], T>(operation: (...args: Args) => T, ...args: Args) => T
   readonly check: () => void
   readonly fatal: (message: string) => never
   readonly pathIndex: (path: number[], depth: number, fork?: { kind: ForkKind; optionCount: number }) => number
@@ -46,6 +57,17 @@ export function withSearchGuard<T>(run: (guard: SearchGuard) => T): T {
     if (failure.value === null) failure.value = new Error(message)
     throw new Error(failure.value.message)
   }
+  // Pass the payload directly. Capturing a fork request in a wrapper closure
+  // retains its option formatter and can copy an entire async report per leaf.
+  // Guard only the effect operation. After a successful resume the caller's
+  // model code (including any ordinary throw) runs outside this catch.
+  const perform: SearchGuard["perform"] = (operation, ...args) => {
+    try {
+      return operation(...args)
+    } catch (error) {
+      return fatal(safeFormatError(error, "Unable to capture search continuation"))
+    }
+  }
   const pathIndex: SearchGuard["pathIndex"] = (path, depth, fork) => {
     check()
     if (depth >= path.length) return 0
@@ -58,7 +80,7 @@ export function withSearchGuard<T>(run: (guard: SearchGuard) => T): T {
   }
   let result: T
   try {
-    result = run({ check, fatal, pathIndex })
+    result = run({ check, fatal, perform, pathIndex })
   } catch (error) {
     throw failure.value ?? error
   }
@@ -84,7 +106,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
   // Fatal errors live above all worlds in the driver. A branch outcome, on
   // the other hand, must be copied with this continuation and never its siblings.
   // Search.prune unwinds finally blocks, which may return or call the API again.
-  let terminal: "fail" | "pruned" | "truncated" | null = null
+  let terminal: "recording" | "fail" | "pruned" | "truncated" | null = null
   const ended = {}
   const checkActive = () => {
     guard.check()
@@ -142,22 +164,25 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
     snapshot,
   }
 
+  const abortBranch = (): never => guard.perform(Search.prune)
+
   const prune = (): never => {
     requireOuter()
-    terminal = "pruned"
+    terminal = "recording"
     try {
       hooks.prune(session)
+      terminal = "pruned"
     } catch (error) {
-      return guard.fatal(error instanceof Error ? error.message : "Unable to record pruned branch")
+      return guard.fatal(safeFormatError(error, "Unable to record pruned branch"))
     }
-    return Search.prune()
+    return abortBranch()
   }
 
   const visit = (key: string) => {
     checkActive()
     if (hooks.visit?.(key, session)) {
       terminal = "pruned"
-      Search.prune()
+      abortBranch()
     }
   }
 
@@ -174,9 +199,9 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
     stateReader = read
   }
 
-  // At a scheduler boundary the suspended frames are the program counters. Use spawn
-  // order, independent of which actor happened to yield last. The projection supplies
-  // the rest of the state, including any relevant locals the model hasn't exposed.
+  // Frames identify program counters in spawn order. While a predicate is
+  // parked, the queue also determines the scan order (including random draws).
+  // Without predicates every queued actor is selectable regardless of order.
   const visitState = (kind: string, site: number, label = "") => {
     if (callbackDepth > 0 || site === 0 || activeJoin === 0 || stateReader === null || !hooks.visit) return
     if (frames.some(frame => frame.status !== "done" && frame.site === 0)) return
@@ -186,9 +211,12 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
         : frames.map((frame) =>
             frame.status === "done" ? [frame.actor, "done", frame.daemon] : [frame.actor, frame.status, frame.site, frame.locals, frame.daemon],
           )
+    const queue = fibers.some(fiber => fiber.condition !== null)
+      ? fibers.map(fiber => fiber.frame.actorId)
+      : null
     const read = stateReader
     const data = provisional(() => encodeValue(read(), new Set(), guard.fatal))
-    visit(JSON.stringify([kind, site, activeJoin, label, actors, Fx.randomState(), data]))
+    visit(JSON.stringify([kind, site, activeJoin, label, actors, queue, Fx.randomState(), data]))
   }
 
   const noteActor = (actor: string) => {
@@ -206,7 +234,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
     checkActive()
     if (chosen === null) {
       terminal = "truncated"
-      return Search.prune()
+      return abortBranch()
     }
     Fx.restoreRandomState(cursor)
     session.decisions.push(chosen)
@@ -261,16 +289,17 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
 
   const fail = (message: string, line: number): never => {
     checkActive()
-    terminal = "fail"
+    terminal = "recording"
     try {
       const snapshot = session.snapshot()
       record(snapshot === undefined ? { kind: "assert", message } : { kind: "assert", message, snapshot }, line)
       hooks.fail(message, session)
+      terminal = "fail"
     } catch (error) {
       // A failed snapshot or terminal validation must not let the model resume a failed assertion.
-      return guard.fatal(error instanceof Error ? error.message : "Unable to record assertion failure")
+      return guard.fatal(safeFormatError(error, "Unable to record assertion failure"))
     }
-    return Search.prune()
+    return abortBranch()
   }
 
   /**
@@ -432,7 +461,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
     currentFrame.site = site
     currentFrame.status = "yielded"
     if (event !== undefined) logStep(currentActor, event, encoded, line, true)
-    Actor.yield(null)
+    guard.perform(Actor.yield, null)
   }
 
   const waitUntilAt = (line: number, condition: () => boolean, site = line) => {
@@ -442,7 +471,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
     while (!testCondition(condition)) {
       currentFrame.site = site
       currentFrame.status = "waiting"
-      Actor.yield(condition)
+      guard.perform(Actor.yield, condition)
     }
   }
 
@@ -550,7 +579,12 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
         let promise: Promise<T>
         try { promise = fn() }
         catch (reason) { return Promise.reject(reason) }
-        if (!(promise instanceof Promise)) return guard.fatal("exploreAsync work must return a Promise.")
+        // Both VMs expose the internal Promise tag without installing reactions.
+        // Reject custom tags before toString can invoke a getter or accept a spoof.
+        if (!(promise instanceof Promise) || Symbol.toStringTag in promise ||
+            Object.prototype.toString.call(promise) !== "[object Promise]") {
+          return guard.fatal("exploreAsync work must return a Promise.")
+        }
         return promise
       }
       const report = Fx.explorePromisesReport(invoke, {
@@ -584,7 +618,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
       try {
         return collect()
       } catch (error) {
-        return guard.fatal(error instanceof Error ? error.message : "Promise exploration failed")
+        return guard.fatal(safeFormatError(error, "Promise exploration failed"))
       } finally {
         insideAsync = false
       }
@@ -770,6 +804,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
     // An API call in cleanup can reach this boundary even while the original
     // abort is unwinding. Its outcome has already been recorded exactly once.
     guard.check()
+    if (terminal === "recording") return guard.fatal("Unable to record branch outcome")
     if (terminal === null) throw error
   }
 }
