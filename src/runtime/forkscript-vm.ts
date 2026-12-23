@@ -1,8 +1,9 @@
-import { Context, Duration, Effect, Layer, Schema } from "effect"
+import { Context, Duration, Effect, flow, Layer, Schema } from "effect"
 import type { Types } from "effect"
 import type { Runtime } from "forkscript/effect"
 
 import type { VmError } from "./errors.ts"
+import { VmExecutionError } from "./vm-execution-error.ts"
 import { settleVmResult, VmResult } from "./vm-result.ts"
 
 export interface VmSettings {
@@ -16,7 +17,11 @@ export interface ExecuteOptions extends VmSettings {
   readonly maxOutputBytes?: number | undefined
 }
 
-const decodeResult = Schema.decodeEffect(VmResult)
+export const settleForkScriptResult = flow(
+  Schema.decodeUnknownEffect(VmResult),
+  Effect.mapError((cause) => new VmExecutionError({ kind: "MalformedOutput", message: cause.message })),
+  Effect.flatMap(settleVmResult)
+)
 
 const limitsOf = ({ timeout, maxOutputBytes, maxLiveObjects }: ExecuteOptions): Runtime.Limits => {
   const limits: Types.Mutable<Runtime.Limits> = {}
@@ -56,7 +61,7 @@ export class ForkScriptVm extends Context.Service<
         })
         const result = yield* runtime.execute(program)
 
-        return yield* decodeResult(result).pipe(Effect.orDie, Effect.flatMap(settleVmResult))
+        return yield* settleForkScriptResult(result)
       }),
     })
   )

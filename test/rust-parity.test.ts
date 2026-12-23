@@ -46,6 +46,37 @@ const countersOf = (metrics: CheckMetrics) => [
 
 describe.runIf(rustAvailable)("TypeScript VM ↔ Rust VM parity", () => {
   layer(ForkCheckNodeLayer)("ForkCheckEngine on both VMs", (it) => {
+    it.effect("runs a helper with its own locals inside finally on both VMs", () =>
+      Effect.gen(function* finallyHelpers() {
+        const engine = yield* ForkCheckEngine
+        // The expected balance is right only when the helper reads its own `refund` on every way out of the try.
+        const model = (expected: number) => `export default function model(check) {
+          let balance = 100
+          const how = check.choose("transfer ends by", ["return", "throw", "end"])
+          const transfer = () => {
+            balance -= 30
+            try {
+              if (how === "return") return
+              if (how === "throw") throw new Error("declined")
+            } finally {
+              const settle = () => { const refund = 30; const apply = () => refund; balance += apply() }
+              settle()
+            }
+          }
+          try { transfer() } catch {}
+          check.assert(balance === ${expected}, "balance " + balance)
+        }`
+
+        for (const vm of ["ts", "rust"] as const) {
+          const correct = yield* engine.checkSource(model(100), { vm })
+          assert.strictEqual(correct.status, "PASS", vm)
+          assert.strictEqual(correct.metrics.completed, 3, vm)
+          const broken = yield* engine.checkSource(model(70), { vm })
+          assert.strictEqual(broken.status, "COUNTEREXAMPLE", vm)
+        }
+      })
+    )
+
     it.effect("maps execution failures to the same model line and column on both VMs", () =>
       Effect.gen(function* executionLocation() {
         const engine = yield* ForkCheckEngine

@@ -1,7 +1,7 @@
 import { assert, describe, it } from "@effect/vitest"
 import { Effect, Exit, Fiber, Predicate } from "effect"
 
-import { ForkScriptVm } from "../src/runtime/forkscript-vm.ts"
+import { ForkScriptVm, settleForkScriptResult } from "../src/runtime/forkscript-vm.ts"
 import { settleVmResult } from "../src/runtime/vm-result.ts"
 import { failureOf } from "./failure-of.ts"
 
@@ -42,6 +42,20 @@ describe("ForkScriptVm", () => {
       assert.strictEqual(error._tag, "VmExecutionError")
       assert.include(error.message, "boom")
     }).pipe(Effect.provide(ForkScriptVm.layer))
+  )
+
+  it.effect("reports a malformed VM diagnostic as a typed execution failure", () =>
+    Effect.gen(function* malformedOutput() {
+      const error = yield* failureOf(
+        settleForkScriptResult({
+          ok: false,
+          error: { kind: "TypeError", message: "boom", location: { line: 1.5, column: 1 } },
+        })
+      )
+
+      assert.deepInclude(error, { _tag: "VmExecutionError", kind: "MalformedOutput" })
+      assert.include(error.message, "line")
+    })
   )
 
   it.effect("turns the time budget into a VmBudgetExceededError", () =>

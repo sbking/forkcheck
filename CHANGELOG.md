@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1 - 2026-12-23
+
+- The Rust runner no longer stops with "Internal interpreter error" when a `finally` block contains a function that declares its own local variables, such as a cleanup helper. The TypeScript VM was not affected.
+- A malformed result from the TypeScript VM is reported as an execution error instead of an unhandled defect.
+- Both VMs now use ForkScript at `03a772e7`, which includes later upstream PsychoScript fixes.
+- Traces keep the contents of deeply nested watched values that 0.2.0 left out.
+
 ## 0.2.0 - 2026-12-20
 
 - Models can use `declare namespace`, `export declare namespace` and `declare module` for types. Runtime namespaces and modules still produce a syntax error.

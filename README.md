@@ -192,7 +192,7 @@ Run `pnpm run pack:runner` on each target to build its platform-specific npm tar
 
 ## Development
 
-Check out [ForkScript 0.2.0](https://github.com/sbking/forkscript/commit/661f776aaba2cec6776898b1d0be5b6a3d15962e) beside ForkCheck as `../forkscript`. Build it with Bun before installing ForkCheck with the pnpm version in `package.json`. The workspace overrides the exact ForkScript development dependency with that checkout. Cargo uses its matching crate. The published CLI bundles the TypeScript VM, so consumers need no sibling checkout.
+Check out [ForkScript at `03a772e7`](https://github.com/sbking/forkscript/commit/03a772e79a46601680ca0149729b9a8fadc33fc1) beside ForkCheck as `../forkscript`. Build it with Bun before installing ForkCheck with the pnpm version in `package.json`. The workspace overrides the exact ForkScript development dependency with that checkout. Cargo uses its matching crate. The published CLI bundles the TypeScript VM, so consumers need no sibling checkout.
 
 ```sh
 (cd ../forkscript && bun install --frozen-lockfile && bun run build)

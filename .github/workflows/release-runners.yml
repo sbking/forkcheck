@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: sbking/forkscript
-          ref: 661f776aaba2cec6776898b1d0be5b6a3d15962e
+          ref: 03a772e79a46601680ca0149729b9a8fadc33fc1
           path: forkscript
           persist-credentials: false
       - uses: actions/setup-node@v6
