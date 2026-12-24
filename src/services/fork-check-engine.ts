@@ -15,13 +15,9 @@ const candidates = (path: Path.Path, importer: string, specifier: string): reado
   const file = path.resolve(path.dirname(importer), specifier)
   const index = [path.join(file, "index.ts"), path.join(file, "index.js")]
 
-  // As in Node and TypeScript, `.` and `..` name a directory, even beside a file with the same name.
-  if (/(?:^|\/)\.{1,2}$/u.test(specifier)) {
+  // As in TypeScript, `.`, `..` and a trailing slash name a directory, even beside a file with the same name.
+  if (/(?:^|\/)\.{0,2}$/u.test(specifier)) {
     return index
-  }
-
-  if (specifier.endsWith("/")) {
-    return [...index, `${file}.ts`, `${file}.js`]
   }
 
   if (file.endsWith(".js")) {

@@ -3,12 +3,20 @@ import { Context, Effect, Layer } from "effect"
 import { transform } from "sucrase"
 
 import { CallSiteInsertion } from "./call-site-insertion.ts"
-import { callSiteEdits, functionNamed, isFunctionNode } from "./call-site-instrumentation.ts"
+import { callSiteEdits, checkedModel, functionNamed, isFunctionNode } from "./call-site-instrumentation.ts"
 import type { CallSiteHook, Edit, FunctionNode } from "./call-site-instrumentation.ts"
 import type { ModelCompileError } from "./errors.ts"
 import { MissingModelExportError } from "./missing-model-export-error.ts"
 import { ModelFactory } from "./model-factory.ts"
-import { applyEdits, blank, exportedName, locationOf, parseModelModule, syntaxError } from "./model-module.ts"
+import {
+  applyEdits,
+  blank,
+  blankStatement,
+  exportedName,
+  locationOf,
+  parseModelModule,
+  syntaxError,
+} from "./model-module.ts"
 import type { ModelModule, ModelModules } from "./model-module.ts"
 import type { ModelSyntaxError } from "./model-syntax-error.ts"
 import { bundleModules } from "./module-bundle.ts"
@@ -87,7 +95,7 @@ const rewriteNamedExport = (rewrite: ModelRewrite, node: ExportNamedDeclaration)
     }
   }
 
-  rewrite.edits.push(blank(rewrite.js, node.start, node.end))
+  rewrite.edits.push(blankStatement(rewrite.js, node.start, node.end))
 }
 
 const bindDefaultExpression = (rewrite: ModelRewrite, node: ExportDefaultDeclaration) => {
@@ -179,12 +187,15 @@ const rewriteModel = Effect.fnUntraced(function* rewriteModel(module: ModelModul
     entry === undefined || options.callSiteHook === undefined
       ? []
       : callSiteEdits(entry, js, options.callSiteHook, program)
+  const { callSiteHook } = options
+  const wrap = (model: string) =>
+    callSiteHook?.includeSite && edits.length > 0 ? checkedModel(model, callSiteHook) : model
   const callSites = edits.map(
     ({ line, column, start, end, text }) => new CallSiteInsertion({ line, column, length: text.length - (end - start) })
   )
 
   if (modules !== undefined) {
-    const result = yield* bundleModules({ ...module, js: applyEdits(js, edits) }, modules)
+    const result = yield* bundleModules(module, modules, edits, wrap)
 
     if (!result.hasEntry) {
       return yield* missingEntry(module)
@@ -210,7 +221,7 @@ const rewriteModel = Effect.fnUntraced(function* rewriteModel(module: ModelModul
   )
 
   const required = {
-    source: `function() {\n${applyEdits(js, [...rewrite.edits, ...edits])}\n;return ${entryName};\n}`,
+    source: `function() {\n${applyEdits(js, [...rewrite.edits, ...edits])}\n;return ${wrap(entryName)};\n}`,
     entryName,
     entryLocation,
     lineOffset: 1,

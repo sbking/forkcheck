@@ -141,7 +141,6 @@ layer(TypeScriptStripper.layer)("TypeScriptStripper", (it) => {
         "",
         "export ",
         "const declare = 1; ",
-        "const declare = 1; declare; ",
         "const declare = 1; declare\n",
         "let declare /* newline\n */ ",
         "const x = 'declare'; ",
@@ -155,6 +154,9 @@ layer(TypeScriptStripper.layer)("TypeScriptStripper", (it) => {
           assert.include(error.message, `TypeScript ${keyword} declarations generate runtime code`, source)
         }
       }
+
+      const statement = "const declare = 1; declare; namespace Foo { export const x = 1 }\nexport default () => 1"
+      assert.strictEqual((yield* failureOf(stripper.modelFactory(statement)))._tag, "ModelSyntaxError")
     })
   )
 
@@ -169,6 +171,10 @@ layer(TypeScriptStripper.layer)("TypeScriptStripper", (it) => {
         "const module: any = { a: 2 }\nexport default () => (module as { a: number }).a",
         "declare namespace A { namespace B { type T = 1 } module C { const y: number } }\nexport default () => 2",
         "declare global { namespace D { interface X { a: 1 } } }\nexport default () => 2",
+        'async function f() { return await /namespace A {/.test("x") }\nexport default () => 2',
+        "const f = (module: unknown): module is { a: 1 } => true\nexport default () => (f(1) ? 2 : 0)",
+        "const f = (namespace: unknown): asserts namespace is { a: 1 } => {}\nexport default () => 2",
+        "const module = 4 as NonNullable<number> / 2\nexport default () => module",
       ]) {
         const factory = yield* stripper.modelFactory(source)
         const value = yield* runFactory(factory.source, "0").pipe(Effect.provide(ForkScriptVm.layer))
@@ -183,12 +189,26 @@ layer(TypeScriptStripper.layer)("TypeScriptStripper", (it) => {
       for (const [prefix, line] of [
         ["const n: any = 4; const h = n! / 2; const s = 'x/'\nfunction f() {}\n", 3],
         ["declare namespace A { namespace B { type T = 1 } }\n", 2],
+        ["const n = 4 as NonNullable<number> / 2\n", 2],
+        ["const n = 2!! / 2\n", 2],
+        ['async function g() { return await /\\d/.test("0") }\n', 2],
+        ["const s = `${'}'}` as string\n", 2],
+        ['declare module "pkg"\n', 2],
+        ["declare global {}\n", 2],
       ] as const) {
         const source = `${prefix}namespace f { export const x = 1 }\nexport default () => 1`
         const error = yield* failureOf(stripper.modelFactory(source))
         assert.include(error.message, "TypeScript namespace declarations generate runtime code", source)
         assert.deepInclude(error, { _tag: "ModelSyntaxError", location: { line, column: 0 } }, source)
       }
+    })
+  )
+
+  it.effect("refuses a module with a string name unless it is ambient", () =>
+    Effect.gen(function* stringModule() {
+      const stripper = yield* TypeScriptStripper
+      const error = yield* failureOf(stripper.modelFactory('module "pkg" { const x = 1 }\nexport default () => 1'))
+      assert.include(error.message, "TypeScript module declarations generate runtime code")
     })
   )
 
@@ -244,6 +264,8 @@ layer(TypeScriptStripper.layer)("TypeScriptStripper", (it) => {
           "export function model(n: number) { return n }\nexport default function preferred(n: number) { return n + 1 }",
           "preferred",
         ],
+        ["const run = (n: number) => n + 1\nexport { run as default }\n;[0].forEach(() => {})", "run"],
+        ["const run = (n: number) => n + 1\nexport { run as default }\n[0].forEach(() => {})", "run"],
         ["const __forkcheckModel = 0\nexport default (n: number) => n + 1 + __forkcheckModel", "__forkcheckModel_"],
         ["let run = (n: number) => n + 1; export default run; run = () => 0", "__forkcheckModel"],
         ["let run = (n: number) => n + 1\nexport default run\nrun = () => 0", "__forkcheckModel"],

@@ -47,6 +47,8 @@ jobs:
         run: node scripts/pack-runner.ts ${{ matrix.target }}
       - name: Run the Linux runner on glibc 2.28 and on musl
         if: runner.os == 'Linux'
+        # Fails when docker fails, not only when grep does.
+        shell: bash
         run: |
           tar xzf forkcheck-runner-${{ matrix.target }}-*.tgz
           for image in almalinux:8 alpine:3; do

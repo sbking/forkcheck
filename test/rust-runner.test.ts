@@ -213,6 +213,11 @@ layer(NodeServices.layer)("Rust runner process boundary", (it) => {
       assert.instanceOf(during, RustRunnerError)
       assert.strictEqual(during.reason, "TransportFailed")
       assert.include(during.message, "SIGKILL")
+
+      const partial = yield* failureOf(yield* executable(`printf '{"ok":true,'\nkill -KILL $$`))
+      assert.instanceOf(partial, RustRunnerError)
+      assert.strictEqual(partial.reason, "TransportFailed")
+      assert.include(partial.message, "SIGKILL")
     }).pipe(Effect.scoped)
   )
 

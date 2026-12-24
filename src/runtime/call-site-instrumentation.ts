@@ -156,26 +156,24 @@ const headNamesOf = (node: AnyNode): string[] => {
   return isLoopStatement(node) ? loopHeadNames(node) : []
 }
 
-const reassignedNamesIn = (node: AnyNode): string[] => {
-  const nested = childrenOf(node).flatMap(reassignedNamesIn)
-
-  if (node.type === "AssignmentExpression") {
-    return [...patternNames(node.left), ...nested]
-  }
-
-  if (node.type === "UpdateExpression") {
-    return node.argument.type === "Identifier" ? [node.argument.name, ...nested] : nested
-  }
-
-  if ((node.type === "ForInStatement" || node.type === "ForOfStatement") && node.left.type !== "VariableDeclaration") {
-    return [...patternNames(node.left), ...nested]
+/** The names a node gives a new value, leaving out `const`, `let` and nested nodes. */
+const assignedNames = (node: AnyNode): string[] => {
+  if (node.type === "AssignmentExpression") return patternNames(node.left)
+  if (node.type === "UpdateExpression") return node.argument.type === "Identifier" ? [node.argument.name] : []
+  if (node.type === "ForInStatement" || node.type === "ForOfStatement") {
+    return node.left.type === "VariableDeclaration" ? [] : patternNames(node.left)
   }
 
   // A `var` can share its name with a parameter, so its initializer reassigns that parameter.
   return node.type === "VariableDeclaration" && node.kind === "var"
-    ? [...node.declarations.flatMap(({ id }) => patternNames(id)), ...nested]
-    : nested
+    ? node.declarations.flatMap(({ id }) => patternNames(id))
+    : []
 }
+
+export const reassignedNamesIn = (node: AnyNode): string[] => [
+  ...assignedNames(node),
+  ...childrenOf(node).flatMap(reassignedNamesIn),
+]
 
 type Binding =
   | { readonly kind: "api" }
@@ -184,6 +182,9 @@ type Binding =
   | { readonly kind: "constant" }
 
 type Bindings = Map<string, Binding>
+
+// Stands in for the hook of an object that replaced the API. It leaves the call to that object's own method.
+const unmarked = "function(){return this}"
 
 const apiBinding: Binding = { kind: "api" }
 
@@ -243,8 +244,19 @@ const reductionOwner = (
 }
 
 /**
+ * Wraps a model so its marked calls reach the method their object holds when they run. The model can replace a method,
+ * or copy the API with another one, even through a helper. Such a call runs unmarked, and later calls keep their lines
+ * but no site: a replaced method can run a callback more often than the compiler assumed, so states can't merge.
+ */
+export const checkedModel = (model: string, { hook }: CallSiteHook): string =>
+  `(model=>typeof model!=="function"?model:api=>{const original={...api},at=api.${hook};let replaced=false;` +
+  `api.${hook}=function(line,site,method){if(method===undefined||this[method]===original[method])` +
+  `return at(line,replaced?0:site);replaced=true;return this};return model(api)})(${model})`
+
+/**
  * Marks the API calls in the entry function. It follows a name only while it can't stand for anything else: the
  * parameter, its destructured methods, and local aliases that nothing reassigns. Calls it can't follow stay unmarked.
+ * The model can still replace a method on the object itself, so the hook compares the method when the call runs.
  */
 export const callSiteEdits = (
   entry: FunctionNode,
@@ -257,6 +269,9 @@ export const callSiteEdits = (
   const followed = new WeakSet<VariableDeclaration>()
   let reassignedNames: ReadonlySet<string> | undefined
   const reassigned = (name: string) => (reassignedNames ??= new Set(reassignedNamesIn(entry))).has(name)
+
+  // Set when the model replaces its parameter. Direct calls may then reach any object, so they stay as written.
+  let apiReplaced = false
 
   let hookPrefix = "__forkcheckAt"
   while (js.includes(hookPrefix)) hookPrefix += "_"
@@ -307,24 +322,28 @@ export const callSiteEdits = (
     const mark = (site: Identifier) => {
       // The guest reserves -3 for an incomplete control position. Keep the
       // actual source line for traces even when a visit must be skipped.
-      const position = owner && reducible.has(owner) ? site.start : -3
-      return `(${site.loc?.start.line ?? 0}${hook.includeSite ? `,${position}` : ""})`
+      // The proof also relies on `spawn` starting its body once, which a replacement need not do.
+      const position = owner && !apiReplaced && reducible.has(owner) ? site.start : -3
+      return `${site.loc?.start.line ?? 0}${hook.includeSite ? `,${position},"${method}"` : ""}`
     }
     if (callee.type === "Identifier" && binding?.kind === "method") {
       const renamed = callee.name !== binding.method
+      // The hook runs whatever the name holds, and marks the call only when that is the API's own method.
       sites.push(() =>
         push(
           callee.start,
           renamed ? callee.end : callee.start,
-          `${binding.hook}${mark(callee)}.${renamed ? binding.method : ""}`,
+          `${binding.hook}.call({${binding.method}:${callee.name}},${mark(callee)}).${renamed ? binding.method : ""}`,
           callee.loc?.start
         )
       )
     } else if (member !== undefined) {
       const { object, property, optional } = member
-      sites.push(() =>
-        push(object.end, object.end, `${optional ? "?" : ""}.${hook.hook}${mark(property)}`, object.loc?.end)
-      )
+      sites.push(() => {
+        if (!apiReplaced) {
+          push(object.end, object.end, `${optional ? "?" : ""}.${hook.hook}(${mark(property)})`, object.loc?.end)
+        }
+      })
     }
   }
 
@@ -383,7 +402,8 @@ export const callSiteEdits = (
         names = methodsIn(id, fixed)
       }
 
-      if (names.length > 0) push(end, end, `,${bindMethods(bindings, names)}=${api}.${hook.hook}`, loc?.end)
+      if (names.length > 0)
+        push(end, end, `,${bindMethods(bindings, names)}=${api}.${hook.hook}??${unmarked}`, loc?.end)
     }
   }
 
@@ -421,6 +441,7 @@ export const callSiteEdits = (
 
   const visit = (node: AnyNode, outer: Bindings): void => {
     if (node.type === "CallExpression") instrument(node, outer)
+    if (assignedNames(node).some((name) => outer.get(name)?.kind === "api")) apiReplaced = true
     if (hook.includeSite && node.type === "Identifier") noteReference(node, outer)
     ancestors.push(node)
     visitChildren(node, outer)
@@ -456,7 +477,7 @@ export const callSiteEdits = (
       push(
         start + 1,
         start + 1,
-        `${hook.hook}:${bindMethods(bindings, names)},`,
+        `${hook.hook}:${bindMethods(bindings, names)}=${unmarked},`,
         loc ? { line: loc.start.line, column: loc.start.column + 1 } : undefined
       )
     }

@@ -7,6 +7,8 @@ import { ModelSyntaxError } from "../src/runtime/model-syntax-error.ts"
 import { UnsupportedImportError } from "../src/runtime/unsupported-import-error.ts"
 import { ForkCheckEngine } from "../src/services/fork-check-engine.ts"
 
+const vms = process.env.FORKCHECK_REQUIRE_RUST === "1" ? (["ts", "rust"] as const) : (["ts"] as const)
+
 const project = Effect.gen(function* project() {
   const fs = yield* FileSystem.FileSystem
   const path = yield* Path.Path
@@ -179,6 +181,66 @@ layer(ForkCheckNodeLayer)("file model modules", (it) => {
       const located = yield* Effect.flip(engine.checkFile(file))
       assert.instanceOf(located, GuestExecutionError)
       assert.deepStrictEqual(located.modelLocation, { file: values, line: 1, column: 25 })
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("throws when a module reads an exported variable before its declaration runs", () =>
+    Effect.gen(function* uninitializedExports() {
+      const { write, engine } = yield* project
+      const file = yield* write("main.ts", 'import { a } from "./values"\nexport default () => a')
+      for (const vm of vms) {
+        for (const source of [
+          "export const a = typeof b, b = 1",
+          "export const a = b\nexport const b = 1",
+          "const read = () => b\nexport const a = read()\nexport let b = 1",
+          "export const a = b\nexport class b {}",
+          "export const a = b\nexport const { b } = { b: 1 }",
+        ]) {
+          yield* write("values.ts", source)
+          const error = yield* Effect.flip(engine.checkFile(file, { vm }))
+          assert.instanceOf(error, GuestExecutionError, `${vm}: ${source}`)
+          assert.include(error.message, "ReferenceError", `${vm}: ${source}`)
+        }
+      }
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("shows importers every later value of an exported variable", () =>
+    Effect.gen(function* liveExports() {
+      const { write, engine } = yield* project
+      const file = yield* write(
+        "main.ts",
+        [
+          'import first, { a, set } from "./values"',
+          'import * as values from "./values"',
+          "export default (check: any) => {",
+          "  const before = a",
+          "  set()",
+          '  check.assert([before, a, values.a, first, values.default].join(" ") === "1 9 9 3 3", "stale")',
+          "}",
+        ].join("\n")
+      )
+      for (const vm of vms) {
+        for (const update of ["a = 9", "a += 8", "[a] = [9]", "({ x: a } = { x: 9 })", "for (a of [9]);"]) {
+          yield* write("values.ts", `let a = 1\nexport { a }\nexport const set = () => { ${update} }\nexport default 3`)
+          const result = yield* engine.checkFile(file, { vm })
+          assert.strictEqual(result.status, "PASS", `${vm}: ${update}`)
+        }
+      }
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("never resolves a trailing slash to a file", () =>
+    Effect.gen(function* trailingSlash() {
+      const { write, engine } = yield* project
+      yield* write("area.ts", 'export const name = "sibling file"')
+      yield* write("area/other.ts", "export {}")
+      const file = yield* write("main.ts", 'import { name } from "./area/"\nexport default () => name')
+      const error = yield* Effect.flip(engine.checkFile(file))
+      assert.instanceOf(error, UnsupportedImportError)
+      assert.include(error.message, "Cannot resolve")
+      yield* write("area/index.ts", 'export const name = "index"')
+      assert.strictEqual((yield* engine.checkFile(file)).status, "PASS")
     }).pipe(Effect.scoped)
   )
 

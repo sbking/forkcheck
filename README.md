@@ -100,9 +100,9 @@ npx forkcheck show fencing-lock --variant fixed
 
 Both deposits can read zero, so the second write can erase the first. Use `balance = credit(balance, 10)` at the write to model an atomic update. Verify that the actual storage operation provides that guarantee.
 
-File checks and replays resolve static relative imports such as `./bank`, `./bank.ts`, `../fees`, and directory indexes, including `.` and `..`. The `./bank.js` import above falls back to `bank.ts` when there is no JavaScript file. ForkCheck erases type-only imports.
+File checks and replays resolve static relative imports such as `./bank`, `./bank.ts`, `../fees`, and directory indexes, including `.` and `..`. A specifier that ends in a slash, such as `./bank/`, always names a directory. The `./bank.js` import above falls back to `bank.ts` when there is no JavaScript file. ForkCheck erases type-only imports.
 
-You can destructure the parameter, as in `({ spawn, join }: CheckAPI)`, or give it or one of its methods another name. Traces still show the line of each call, and the same `stateKey` rules apply. ForkCheck can't follow the API into a helper outside the default export, a property such as `ctx.check`, a variable you reassign, or a model wrapped in another function. Calls made that way work, but they have no line number and never merge states.
+You can destructure the parameter, as in `({ spawn, join }: CheckAPI)`, or give it or one of its methods another name. Traces still show the line of each call, and the same `stateKey` rules apply. ForkCheck can't follow the API into a helper outside the default export, a property such as `ctx.check`, a variable you reassign, or a model wrapped in another function. Calls made that way work, but they have no line number and never merge states. If your model replaces a method, as in `check.step = mine`, its calls run your method, and states stop merging once one does.
 
 ## CheckAPI at a glance
 
@@ -165,7 +165,7 @@ A failed assertion or prune ends the branch even if a `finally` block returns. I
 | 0 | PASS within the model |
 | 1 | A counterexample was found |
 | 2 | TRUNCATED by a budget or VACUOUS because all paths were discarded by assumptions |
-| 3 | Invalid input, configuration, or execution error, including a crash or a long flag written with one dash |
+| 3 | Invalid input, configuration, or execution error, including a crash or a long flag written with one dash. `-help` and `-version` are the only two that work |
 
 Investigate `VACUOUS` before opting in to `--allow-vacuous`. Closing a finite cycle by deduplication alone can legitimately produce `PASS` with zero completions.
 
@@ -196,7 +196,7 @@ ForkScript behaves differently from JavaScript in a few places. Each one can tur
 
 | In a model | JavaScript | ForkCheck | Do this instead |
 | --- | --- | --- | --- |
-| `[3, 10, 2].sort()` or `toSorted()` on numbers or BigInts | Compares them as text: 10, 2, 3 | Compares them as numbers: 2, 3, 10 | Pass a comparator, such as `(a, b) => a - b`. If your real code has none, use `(a, b) => String(a) < String(b) ? -1 : 1` in the model to see what it does. |
+| `[3, 10, 2].sort()` or `toSorted()` on numbers or BigInts | Compares them as text: 10, 2, 3 | Compares them as numbers: 2, 3, 10 | Pass a comparator, such as `(a, b) => (a < b ? -1 : a > b ? 1 : 0)`. Don't use `a - b` for BigInts, because a comparator can't return one. If your real code has none, use `(a, b) => (String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0)` in the model to see what it does. |
 | A comparator that returns a boolean, such as `(a, b) => a > b` | Usually leaves the order as it was | Sorts | Return a negative number, zero or a positive number. Check your real code for the same mistake. |
 | A Promise given an object whose `then` is a getter | Runs the getter at once | Runs the getter in a later Promise job | Use an ordinary `then` method. To model a value read at a certain moment, copy it into a variable first. |
 | `Promise.race([])` | Stays pending forever | Rejects with a `TypeError` | Don't race an empty list. To model a reply that never comes, leave it out of the race. |
@@ -215,6 +215,8 @@ pnpm run build:rust
 export FORKCHECK_RUST_RUNNER="$PWD/rust-runner/target/release/forkcheck-rust-runner"
 npx forkcheck scenario fencing-lock --variant fixed --vm rust
 ```
+
+A runner you build or choose yourself must come from the same ForkCheck version as the package. ForkCheck doesn't check this, and an older runner silently leaves out newer warnings, such as those for unhandled Promise rejections.
 
 The equivalent Cargo command is `cargo build --release --locked --manifest-path rust-runner/Cargo.toml`. ForkCheck checks `FORKCHECK_RUST_RUNNER` first, then the optional `@forkcheck/runner-<platform>-<arch>` package, bundled `bin/`, the repository’s release binary, and `forkcheck-rust-runner` on `PATH`.
 
