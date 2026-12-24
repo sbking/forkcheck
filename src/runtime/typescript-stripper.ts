@@ -3,8 +3,8 @@ import { Context, Effect, Layer } from "effect"
 import { transform } from "sucrase"
 
 import { CallSiteInsertion } from "./call-site-insertion.ts"
-import { callSiteEdits, firstParameterName, isFunctionNode, topLevelFunctions } from "./call-site-instrumentation.ts"
-import type { CallSiteEdit, CallSiteHook, Edit, FunctionNode } from "./call-site-instrumentation.ts"
+import { callSiteEdits, functionNamed, isFunctionNode } from "./call-site-instrumentation.ts"
+import type { CallSiteHook, Edit, FunctionNode } from "./call-site-instrumentation.ts"
 import type { ModelCompileError } from "./errors.ts"
 import { MissingModelExportError } from "./missing-model-export-error.ts"
 import { ModelFactory } from "./model-factory.ts"
@@ -135,22 +135,12 @@ const rewriteDefaultExport = (rewrite: ModelRewrite, node: ExportDefaultDeclarat
 
 const entryFunctionOf = (rewrite: ModelRewrite, program: Program, entryName: string): FunctionNode | undefined => {
   if (entryName !== rewrite.binding) {
-    return topLevelFunctions(program).get(entryName)
+    return functionNamed(program, entryName)
   }
 
   return rewrite.defaultReference === undefined
     ? rewrite.defaultFunction
-    : topLevelFunctions(program).get(rewrite.defaultReference)
-}
-
-const instrumentEntry = (entry: FunctionNode | undefined, hook: CallSiteHook | undefined): CallSiteEdit[] => {
-  if (entry === undefined || hook === undefined) {
-    return []
-  }
-
-  const receiver = firstParameterName(entry)
-
-  return receiver === undefined ? [] : callSiteEdits(entry, receiver, hook)
+    : functionNamed(program, rewrite.defaultReference)
 }
 
 const missingEntry = (module: ModelModule) =>
@@ -185,8 +175,13 @@ const rewriteModel = Effect.fnUntraced(function* rewriteModel(module: ModelModul
   const entry = entryFunctionOf(rewrite, program, entryName)
   const entryLocation = locationOf(entry ?? program.body[0] ?? program, module)
   const modules = module.requests.length === 0 ? undefined : options.modules
-  const edits = instrumentEntry(entry, options.callSiteHook)
-  const callSites = edits.map(({ line, column, text }) => new CallSiteInsertion({ line, column, length: text.length }))
+  const edits =
+    entry === undefined || options.callSiteHook === undefined
+      ? []
+      : callSiteEdits(entry, js, options.callSiteHook, program)
+  const callSites = edits.map(
+    ({ line, column, start, end, text }) => new CallSiteInsertion({ line, column, length: text.length - (end - start) })
+  )
 
   if (modules !== undefined) {
     const result = yield* bundleModules({ ...module, js: applyEdits(js, edits) }, modules)

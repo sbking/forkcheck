@@ -1,5 +1,5 @@
 import { parse, tokenizer } from "acorn"
-import type { AnyNode, Identifier, Literal, Node, Program } from "acorn"
+import type { AnyNode, Identifier, Literal, Node, Program, Token, VariableDeclaration } from "acorn"
 import { Effect, Option, Predicate, Schema } from "effect"
 import { transform } from "sucrase"
 
@@ -122,36 +122,108 @@ export const unsupportedImport = (
 
 const nonErasable = /\b(?:namespace|module)\b/u
 
+const expressionEnd = new Set([
+  "name",
+  "privateId",
+  "num",
+  "string",
+  "regexp",
+  ")",
+  "]",
+  "`",
+  "this",
+  "super",
+  "null",
+  "true",
+  "false",
+])
+
+/**
+ * TypeScript's tokens, as far as a JavaScript tokenizer can read them. The real parse reports a file it can't finish.
+ */
+const typeScriptTokens = (source: string): Token[] => {
+  const tokens: Token[] = []
+  // acorn's tokenizer is its parser, whose `exprAllowed` decides whether a slash divides or starts a regular expression.
+  const reader = tokenizer(source, { ecmaVersion: "latest", locations: true, allowHashBang: true }) as ReturnType<
+    typeof tokenizer
+  > & { exprAllowed: boolean }
+
+  try {
+    for (let token = reader.getToken(); token.type.label !== "eof"; token = reader.getToken()) {
+      const previous = tokens.at(-1)
+
+      // `value! / 2` asserts that a value isn't null, then divides it.
+      if (
+        source.slice(token.start, token.end) === "!" &&
+        previous !== undefined &&
+        expressionEnd.has(previous.type.label) &&
+        previous.loc?.end.line === token.loc?.start.line
+      ) {
+        reader.exprAllowed = false
+      }
+
+      tokens.push(token)
+    }
+  } catch {
+    return tokens
+  }
+
+  return tokens
+}
+
+/** The index of the last token in an ambient declaration, whose body holds only types. */
+const ambientEnd = (tokens: readonly Token[], keyword: number): number => {
+  let index = keyword + 1
+  while (["name", "string", "."].includes(tokens[index]?.type.label ?? "")) index += 1
+
+  if (tokens[index]?.type.label !== "{") return keyword
+
+  for (let depth = 0; index < tokens.length; index += 1) {
+    const label = tokens[index]?.type.label
+    if (label === "{" || label === "${") depth += 1
+    else if (label === "}") depth -= 1
+    if (depth === 0) return index
+  }
+
+  return tokens.length
+}
+
 const checkErasable = (source: string, file?: string): ModelSyntaxError | undefined => {
   if (!nonErasable.test(source)) {
     return undefined
   }
 
-  const tokens = tokenizer(source, { ecmaVersion: "latest", locations: true, allowHashBang: true })
+  const tokens = typeScriptTokens(source)
+  const nameAt = (index: number) => {
+    const token = tokens[index]
+    return token?.type.label === "name" ? source.slice(token.start, token.end) : undefined
+  }
+  // A line break can end a statement whose last identifier happens to be `declare`, `module` or `namespace`.
+  const sameLine = (index: number) => tokens[index]?.loc?.end.line === tokens[index + 1]?.loc?.start.line
 
-  // Comments may separate a modifier from its declaration. A line break
-  // can instead end a statement whose last identifier happens to be declare.
-  let declareLine: number | undefined
-  for (const token of tokens) {
-    const keyword = source.slice(token.start, token.end)
-    const ambient = declareLine !== undefined && declareLine === token.loc?.start.line
-    declareLine = token.type.label === "name" && keyword === "declare" ? token.loc?.end.line : undefined
+  for (let index = 0; index < tokens.length; index += 1) {
+    const keyword = nameAt(index)
 
-    if (ambient || token.type.label !== "name" || !["namespace", "module"].includes(keyword)) {
+    if (keyword === "declare" && sameLine(index)) {
+      const declared = nameAt(index + 1)
+      if (declared === "namespace" || declared === "module" || declared === "global") {
+        index = ambientEnd(tokens, index + 1)
+      }
       continue
     }
 
-    const name = tokens.getToken()
-
-    if (name.type.label !== "name") {
+    if ((keyword !== "namespace" && keyword !== "module") || !sameLine(index)) {
       continue
     }
 
-    const next = tokens.getToken().type.label
+    const name = nameAt(index + 1)
+    const next = tokens[index + 2]?.type.label
+    const start = tokens[index]?.loc?.start
 
-    if ((next === "{" || next === ".") && token.loc !== undefined && token.loc !== null) {
+    // `module as { ... }` reads a variable.
+    if (name !== undefined && name !== "as" && name !== "satisfies" && (next === "{" || next === ".") && start) {
       return new ModelSyntaxError({
-        location: atFile(token.loc.start, file),
+        location: atFile(start, file),
         message:
           `TypeScript ${keyword} declarations generate runtime code. ForkCheck accepts erasable TypeScript. Use a plain object with ` +
           "`as const` or pure functions in a relative module.",
@@ -178,6 +250,43 @@ const stripModel = (source: string, file?: string) => {
   }
 }
 
+/** Applies edits that keep source lines intact, and composes their column shifts with Sucrase's. */
+const editModule = (stripped: ReturnType<typeof stripModel>, edits: readonly Edit[]): ReturnType<typeof stripModel> => {
+  const columns = [...stripped.strippedColumns]
+  let shift = 0
+  let lastLine = 0
+  for (const edit of edits.toSorted((a, b) => a.start - b.start)) {
+    const delta = edit.text.length - (edit.end - edit.start)
+    if (delta === 0) continue
+    const before = stripped.js.slice(0, edit.start)
+    const line = before.split("\n").length
+    if (lastLine !== line) shift = 0
+    lastLine = line
+    const end = edit.end - before.lastIndexOf("\n") - 1
+    for (const [index, item] of columns.entries()) {
+      if (item.line === line && item.generated >= end + shift) {
+        columns[index] = new StrippedColumn({ ...item, generated: item.generated + delta })
+      }
+    }
+    shift += delta
+    columns.push(
+      new StrippedColumn({
+        line,
+        generated: end + shift,
+        original: strippedToOriginal(stripped.strippedColumns, line, end),
+      })
+    )
+  }
+
+  return {
+    ...stripped,
+    js: applyEdits(stripped.js, edits),
+    strippedColumns: columns.sort((a, b) => a.line - b.line || a.generated - b.generated),
+  }
+}
+
+const relativeSpecifier = /^\.{1,2}(?:\/|$)/u
+
 const dynamicImport = (node: AnyNode, module: ModelModule): UnsupportedImportError | undefined => {
   const requireCall =
     node.type === "CallExpression" && node.callee.type === "Identifier" && node.callee.name === "require"
@@ -203,7 +312,37 @@ const dynamicImport = (node: AnyNode, module: ModelModule): UnsupportedImportErr
   return undefined
 }
 
+const usingDeclaration = (node: AnyNode): VariableDeclaration | undefined => {
+  if (node.type === "VariableDeclaration" && (node.kind === "using" || node.kind === "await using")) {
+    return node
+  }
+
+  for (const child of childrenOf(node)) {
+    const found = usingDeclaration(child)
+
+    if (found !== undefined) {
+      return found
+    }
+  }
+
+  return undefined
+}
+
 type ModuleStatement = Program["body"][number]
+
+const declaratorComma = /^(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n\r\u2028\u2029]*)*,/u
+
+/** Gives each exported variable its own declaration. Sucrase exports only the first one in a list. */
+const splitExports = (program: Program, js: string): Edit[] =>
+  program.body.flatMap((node) => {
+    if (node.type !== "ExportNamedDeclaration" || node.declaration?.type !== "VariableDeclaration") return []
+    const { declarations, kind } = node.declaration
+
+    return declarations.slice(0, -1).map(({ end }) => {
+      const comma = end + (declaratorComma.exec(js.slice(end))?.[0].length ?? 1) - 1
+      return { start: comma, end: comma + 1, text: `;export ${kind} ` }
+    })
+  })
 
 const declaredExports = (node: ModuleStatement): string[] => {
   if (node.type === "ExportDefaultDeclaration") {
@@ -287,10 +426,7 @@ const isInlineTypeOnly = (node: ModuleStatement, module: ModelModule, source: st
 }
 
 export const parseModelModule = Effect.fnUntraced(function* parseModelModule(source: string, file?: string) {
-  const invalid = yield* Effect.try({
-    try: () => checkErasable(source, file),
-    catch: (cause) => syntaxError(cause, file, [], false),
-  })
+  const invalid = checkErasable(source, file)
 
   if (invalid !== undefined) {
     return yield* invalid
@@ -314,39 +450,15 @@ export const parseModelModule = Effect.fnUntraced(function* parseModelModule(sou
       catch: (cause) => (cause instanceof ModelSyntaxError ? cause : syntaxError(cause, file)),
     })
     if (changes.length > 0) {
-      // Private-field lowering keeps source lines intact. Compose its column shifts with Sucrase's.
-      const columns = [...stripped.strippedColumns]
-      let shift = 0
-      let lastLine = 0
-      for (const edit of changes.toSorted((a, b) => a.start - b.start)) {
-        const delta = edit.text.length - (edit.end - edit.start)
-        if (delta === 0) continue
-        const before = stripped.js.slice(0, edit.start)
-        const line = before.split("\n").length
-        if (lastLine !== line) shift = 0
-        lastLine = line
-        const end = edit.end - before.lastIndexOf("\n") - 1
-        for (const [index, item] of columns.entries()) {
-          if (item.line === line && item.generated >= end + shift) {
-            columns[index] = new StrippedColumn({ ...item, generated: item.generated + delta })
-          }
-        }
-        shift += delta
-        columns.push(
-          new StrippedColumn({
-            line,
-            generated: end + shift,
-            original: strippedToOriginal(stripped.strippedColumns, line, end),
-          })
-        )
-      }
-      stripped = {
-        ...stripped,
-        js: applyEdits(stripped.js, changes),
-        strippedColumns: columns.sort((a, b) => a.line - b.line || a.generated - b.generated),
-      }
+      stripped = editModule(stripped, changes)
       program = yield* parseJs()
     }
+  }
+
+  const split = splitExports(program, stripped.js)
+  if (split.length > 0) {
+    stripped = editModule(stripped, split)
+    program = yield* parseJs()
   }
 
   const requests: ModuleRequest[] = []
@@ -373,7 +485,7 @@ export const parseModelModule = Effect.fnUntraced(function* parseModelModule(sou
 
     const { specifier, location } = request
 
-    if (!specifier.startsWith("./") && !specifier.startsWith("../")) {
+    if (!relativeSpecifier.test(specifier)) {
       return yield* unsupportedImport(specifier, location, "Unsupported runtime import")
     }
 
@@ -382,6 +494,15 @@ export const parseModelModule = Effect.fnUntraced(function* parseModelModule(sou
     }
 
     requests.push(request)
+  }
+
+  const scoped = usingDeclaration(program)
+
+  if (scoped !== undefined) {
+    return yield* new ModelSyntaxError({
+      location: locationOf(scoped, module),
+      message: `ForkCheck can't run \`${scoped.kind}\` because its VM never disposes the value. Release it in a finally block instead.`,
+    })
   }
 
   const dynamic = dynamicImport(program, module)

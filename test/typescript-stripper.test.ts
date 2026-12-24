@@ -158,6 +158,67 @@ layer(TypeScriptStripper.layer)("TypeScriptStripper", (it) => {
     })
   )
 
+  it.effect("reads the words module and namespace as ordinary TypeScript", () =>
+    Effect.gen(function* ordinaryWords() {
+      const stripper = yield* TypeScriptStripper
+      for (const source of [
+        "// the module under test\nconst half = (n?: number) => n! / 2\nexport default () => half(4)! / 1",
+        "const list = [4] // module\nexport default () => list[0]! / 2 / 1",
+        "const module = 2\nconst current = module\ncurrent.toFixed()\nexport default () => current",
+        "const namespace = 2\nlet owner = namespace\nowner.toFixed()\nexport default () => owner",
+        "const module: any = { a: 2 }\nexport default () => (module as { a: number }).a",
+        "declare namespace A { namespace B { type T = 1 } module C { const y: number } }\nexport default () => 2",
+        "declare global { namespace D { interface X { a: 1 } } }\nexport default () => 2",
+      ]) {
+        const factory = yield* stripper.modelFactory(source)
+        const value = yield* runFactory(factory.source, "0").pipe(Effect.provide(ForkScriptVm.layer))
+        assert.strictEqual(value, 2, source)
+      }
+    })
+  )
+
+  it.effect("still finds a runtime namespace after a non-null assertion, a division and an ambient block", () =>
+    Effect.gen(function* laterNamespaces() {
+      const stripper = yield* TypeScriptStripper
+      for (const [prefix, line] of [
+        ["const n: any = 4; const h = n! / 2; const s = 'x/'\nfunction f() {}\n", 3],
+        ["declare namespace A { namespace B { type T = 1 } }\n", 2],
+      ] as const) {
+        const source = `${prefix}namespace f { export const x = 1 }\nexport default () => 1`
+        const error = yield* failureOf(stripper.modelFactory(source))
+        assert.include(error.message, "TypeScript namespace declarations generate runtime code", source)
+        assert.deepInclude(error, { _tag: "ModelSyntaxError", location: { line, column: 0 } }, source)
+      }
+    })
+  )
+
+  it.effect("refuses using declarations wherever they appear, and keeps using as a name", () =>
+    Effect.gen(function* refusesUsing() {
+      const stripper = yield* TypeScriptStripper
+      for (const [source, column, kind] of [
+        ["using a: any = null", 0, "using"],
+        ["function f() { using a = null }", 15, "using"],
+        ["const f = () => { { using a = null, b = null } }", 20, "using"],
+        ["for (using a of []) {}", 5, "using"],
+        ["for (using a = null; false;) {}", 5, "using"],
+        ["class A { static { using a = null } }", 19, "using"],
+        ["class A { m(x = () => { using a = null }) {} }", 24, "using"],
+        ["switch (1) { case 1: { using a = null } }", 23, "using"],
+        ["async function f() { await using a = null }", 21, "await using"],
+        ["async function f() { for (await using a of []) {} }", 26, "await using"],
+      ] as const) {
+        const error = yield* failureOf(stripper.modelFactory(`${source}\nexport default () => 1`))
+        assert.strictEqual(error._tag, "ModelSyntaxError", source)
+        assert.include(error.message, `can't run \`${kind}\``, source)
+        assert.include(error.message, "finally", source)
+        assert.deepInclude(error, { location: { line: 1, column } }, source)
+      }
+
+      const names = yield* stripper.modelFactory("let using = [1]; using = [2]; export default () => using[0]")
+      assert.strictEqual(yield* runFactory(names.source, "0").pipe(Effect.provide(ForkScriptVm.layer)), 2)
+    })
+  )
+
   it.effect("requires a default export or export function model", () =>
     Effect.gen(function* requiresADefaultExport() {
       const stripper = yield* TypeScriptStripper
@@ -379,6 +440,58 @@ layer(TypeScriptStripper.layer)("TypeScriptStripper", (it) => {
       })
     )
 
+    it.effect("marks calls through destructured methods and aliases, whatever they are renamed to", () =>
+      Effect.gen(function* marksDestructuredCalls() {
+        for (const [parameter, setup, call] of [
+          ["{ step }", "", "step"],
+          ["{ step: log, maybe }", "maybe('x')", "log"],
+          ["{ 'step': log }", "", "log"],
+          ["{ step } = {}", "", "step"],
+          ["m", "const { step } = m", "step"],
+          ["m", "let { step: log } = m", "log"],
+          ["m", "const { maybe } = m; const { step } = m, other = 1", "step"],
+          ["m", "const log = m.step; const again = log", "again"],
+          ["m", "let c = m", "c.step"],
+          ["m", "const c = m; const { step } = c", "step"],
+          ["m", "", "m?.step"],
+        ] as const) {
+          const source = `export default (${parameter}) => {\n  ${setup}\n  const run = () => { ${call}("x") }\n  run()\n}`
+          const { factory, value } = yield* runInstrumented(source)
+          assert.deepStrictEqual(value.log.at(-1), ["step", 3, "x"], source)
+          const line = factory.source.split("\n")[3] ?? ""
+          assert.strictEqual(
+            factory.originalColumn(3, line.indexOf('"x"')),
+            `  const run = () => { ${call}(`.length,
+            source
+          )
+        }
+
+        const { value } = yield* runInstrumented(
+          "export default (m) => {\n  function early() { step('x') }\n  const { step } = m\n  early()\n}"
+        )
+        assert.deepStrictEqual(value.log, [["step", 2, "x"]])
+      })
+    )
+
+    it.effect("leaves names alone when they could stand for something else", () =>
+      Effect.gen(function* leavesUnsafeNames() {
+        for (const [source, log] of [
+          ["export default ({ step }) => {\n  step = () => 1\n  step('x')\n}", []],
+          ["export default function ({ step }) {\n  var step = () => 1\n  step('x')\n}", []],
+          ["export default (m) => {\n  let { step } = m\n  step = () => 1\n  step('x')\n}", []],
+          ["export default ({ step }) => {\n  const f = (step) => step('x')\n  f(() => 1)\n}", []],
+          ["export default ({ step }) => {\n  for (step of [() => 1]) step('x')\n}", []],
+          ["export default (m) => {\n  const ctx = { m }\n  ctx.m.step('x')\n}", [["step", 0, "x"]]],
+          ["export default ({ log, ...rest }) => {\n  rest.step('x')\n}", [["step", 0, "x"]]],
+          ["const helper = ({ step }) => step('x')\nexport default (m) => {\n  helper(m)\n}", [["step", 0, "x"]]],
+        ] as const) {
+          const { factory, value } = yield* runInstrumented(source)
+          assert.deepStrictEqual(value.log, log, source)
+          assert.notMatch(factory.source, /__(?:at|forkcheckAt\d+)\(/u, source)
+        }
+      })
+    )
+
     it.effect("finds the receiver of every default export shape, keeping lines, parentheses and columns", () =>
       Effect.gen(function* findsTheReceiverOf() {
         const cases: readonly { readonly source: string; readonly entry: string; readonly call: string }[] = [
@@ -391,6 +504,11 @@ layer(TypeScriptStripper.layer)("TypeScriptStripper", (it) => {
           {
             source:
               "const myModel = (m: unknown & { step(e: string): void }) => {\n  m.step('x')\n}\nexport default myModel",
+            entry: "__forkcheckModel",
+            call: "m.__at(2).step('x')",
+          },
+          {
+            source: "const model = (m) => {\n  m.step('x')\n}\nconst chosen = model\nexport default chosen",
             entry: "__forkcheckModel",
             call: "m.__at(2).step('x')",
           },

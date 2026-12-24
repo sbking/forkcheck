@@ -68,6 +68,14 @@ describe("ForkScriptVm", () => {
     }).pipe(Effect.provide(ForkScriptVm.layer))
   )
 
+  it.effect("runs under a time budget longer than a Node timer can hold", () =>
+    Effect.gen(function* longBudget() {
+      const vm = yield* ForkScriptVm
+      const program = "let n = 0; while (n < 300000) n++; return n"
+      assert.strictEqual(yield* vm.execute(program, { timeout: 3_000_000_000 }), 300_000)
+    }).pipe(Effect.provide(ForkScriptVm.layer))
+  )
+
   it.effect("turns a truncated result into a VmBudgetExceededError", () =>
     Effect.gen(function* turnsTruncatedResults() {
       const vm = yield* ForkScriptVm

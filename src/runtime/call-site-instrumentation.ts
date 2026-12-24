@@ -10,10 +10,14 @@ import type {
   ForStatement,
   FunctionDeclaration,
   FunctionExpression,
+  Identifier,
+  ObjectPattern,
   Pattern,
+  Position,
   Program,
   Statement,
   SwitchStatement,
+  VariableDeclaration,
 } from "acorn"
 import { Predicate } from "effect"
 
@@ -140,15 +144,7 @@ const ownNamesOf = (fn: FunctionNode): string[] => {
   return [...ownName, ...fn.params.flatMap((param) => patternNames(param))]
 }
 
-const blockNamesOf = (node: AnyNode): string[] => {
-  if (node.type === "BlockStatement") {
-    return lexicalNamesIn(node.body)
-  }
-
-  if (node.type === "StaticBlock") {
-    return [...lexicalNamesIn(node.body), ...varNamesIn(node)]
-  }
-
+const headNamesOf = (node: AnyNode): string[] => {
   if (node.type === "CatchClause") {
     return patternNames(node.param)
   }
@@ -160,136 +156,336 @@ const blockNamesOf = (node: AnyNode): string[] => {
   return isLoopStatement(node) ? loopHeadNames(node) : []
 }
 
-// Only the entry and an inline actor body start with a known caller. In a
-// helper the caller may be in cleanup or may have operands on its stack.
-// Keep line numbers for tracing even where automatic reduction is unsafe.
-const canReduce = (call: CallExpression, ancestors: readonly AnyNode[], roots: ReadonlySet<FunctionNode>): boolean => {
+const reassignedNamesIn = (node: AnyNode): string[] => {
+  const nested = childrenOf(node).flatMap(reassignedNamesIn)
+
+  if (node.type === "AssignmentExpression") {
+    return [...patternNames(node.left), ...nested]
+  }
+
+  if (node.type === "UpdateExpression") {
+    return node.argument.type === "Identifier" ? [node.argument.name, ...nested] : nested
+  }
+
+  if ((node.type === "ForInStatement" || node.type === "ForOfStatement") && node.left.type !== "VariableDeclaration") {
+    return [...patternNames(node.left), ...nested]
+  }
+
+  // A `var` can share its name with a parameter, so its initializer reassigns that parameter.
+  return node.type === "VariableDeclaration" && node.kind === "var"
+    ? [...node.declarations.flatMap(({ id }) => patternNames(id)), ...nested]
+    : nested
+}
+
+type Binding =
+  | { readonly kind: "api" }
+  | { readonly kind: "method"; readonly method: string; readonly hook: string }
+  | { readonly kind: "helper"; readonly fn: FunctionNode }
+  | { readonly kind: "constant" }
+
+type Bindings = Map<string, Binding>
+
+const apiBinding: Binding = { kind: "api" }
+
+// Return the enclosing function only if no pending completion or operand
+// would be lost by reducing here. Check the caller of that function later.
+const reductionOwner = (
+  call: CallExpression,
+  ancestors: readonly AnyNode[],
+  bindings: Bindings,
+  immediateChoice: boolean
+): FunctionNode | undefined => {
   let child: AnyNode = call
   let inExpression = true
   for (let i = ancestors.length - 1; i >= 0; i--) {
     const node = ancestors[i]
-    if (!node) return false
-    if (isFunctionNode(node)) return roots.has(node) && child === node.body
-    if (node.type === "TryStatement" && child === node.finalizer) return false
+    if (!node) return undefined
+    if (isFunctionNode(node)) return child === node.body ? node : undefined
+    if (node.type === "TryStatement" && child === node.finalizer) return undefined
     if (inExpression) {
       if (node.type.endsWith("Statement") || node.type === "VariableDeclarator") {
         inExpression = false
       } else if (node.type === "AssignmentExpression" && node.left.type === "Identifier") {
-        // A compound assignment keeps the old value. It is still available
-        // to the projection when the choice is the first operation on the RHS
-        // (e.g. count += c.maybe("bit") ? 1 : 0) and its arguments are inert.
+        // In count += c.maybe("bit") ? 1 : 0 the projection still sees
+        // the old value. A join or yield could let another actor change it.
         const first = child === call || (child.type === "ConditionalExpression" && child.test === call)
-        if (node.operator !== "=" && (!first || call.arguments.some((arg) => arg.type !== "Literal"))) return false
+        if (
+          node.operator !== "=" &&
+          (!immediateChoice || !first || call.arguments.some((arg) => arg.type !== "Literal"))
+        )
+          return undefined
       } else if (node.type === "BinaryExpression") {
-        if (child !== node.left) return false
+        if (child !== node.left) return undefined
+      } else if (node.type === "CallExpression") {
+        if (child !== node.callee) return undefined
+      } else if (node.type === "MemberExpression") {
+        // In moves[c.choose(...)] the receiver has already been evaluated.
+        // Only a stable binding is still available to the projection.
+        if (
+          child !== node.object &&
+          !(node.object.type === "Identifier" && bindings.get(node.object.name)?.kind === "constant")
+        )
+          return undefined
       } else if (
+        node.type !== "ChainExpression" &&
+        node.type !== "UpdateExpression" &&
         node.type !== "UnaryExpression" &&
         node.type !== "ConditionalExpression" &&
         node.type !== "LogicalExpression" &&
         node.type !== "SequenceExpression"
       ) {
-        return false
+        return undefined
       }
     }
     child = node
   }
-  return false
+  return undefined
 }
 
-export const callSiteEdits = (entry: FunctionNode, receiver: string, hook: CallSiteHook): CallSiteEdit[] => {
+/**
+ * Marks the API calls in the entry function. It follows a name only while it can't stand for anything else: the
+ * parameter, its destructured methods, and local aliases that nothing reassigns. Calls it can't follow stay unmarked.
+ */
+export const callSiteEdits = (
+  entry: FunctionNode,
+  js: string,
+  hook: CallSiteHook,
+  program: Program
+): CallSiteEdit[] => {
   const methods = new Set(hook.methods)
   const edits: CallSiteEdit[] = []
+  const followed = new WeakSet<VariableDeclaration>()
+  let reassignedNames: ReadonlySet<string> | undefined
+  const reassigned = (name: string) => (reassignedNames ??= new Set(reassignedNamesIn(entry))).has(name)
+
+  let hookPrefix = "__forkcheckAt"
+  while (js.includes(hookPrefix)) hookPrefix += "_"
+  let hookCount = 0
+  const nextHook = () => hookPrefix + hookCount++
+
+  const push = (start: number, end: number, text: string, at: Position | undefined) => {
+    if (at !== undefined) edits.push({ start, end, text, line: at.line, column: at.column })
+  }
+
   const ancestors: AnyNode[] = [entry]
-  const roots = new Set<FunctionNode>([entry])
+  const callers = new Map<FunctionNode, Set<FunctionNode | undefined>>()
+  const sites: Array<() => void> = []
+  const reducible = new Set<FunctionNode>()
+  const spawns = new WeakSet<CallExpression>()
 
-  const instrument = (call: CallExpression, receivers: ReadonlySet<string>) => {
+  const addCaller = (fn: FunctionNode, owner: FunctionNode | undefined) => {
+    const uses = callers.get(fn) ?? new Set<FunctionNode | undefined>()
+    uses.add(owner)
+    callers.set(fn, uses)
+  }
+
+  const noteReference = (node: Identifier, bindings: Bindings) => {
+    const binding = bindings.get(node.name)
+    if (binding?.kind !== "helper") return
+    const parent = ancestors.at(-1)
+    if (parent?.type === "VariableDeclarator" && parent.id === node) return
+    if (parent?.type === "MemberExpression" && !parent.computed && parent.property === node) return
+    if (parent?.type === "Property" && !parent.computed && parent.key === node && !parent.shorthand) return
+    const direct =
+      parent?.type === "CallExpression" &&
+      (parent.callee === node || (spawns.has(parent) && parent.arguments[1] === node))
+    addCaller(binding.fn, direct ? reductionOwner(parent, ancestors.slice(0, -1), bindings, false) : undefined)
+  }
+
+  const instrument = (call: CallExpression, bindings: Bindings) => {
     const { callee } = call
-
-    if (callee.type !== "MemberExpression" || callee.computed || callee.optional) {
-      return
+    const member = apiMethodOf(callee, bindings)
+    const binding = callee.type === "Identifier" ? bindings.get(callee.name) : undefined
+    const method = binding?.kind === "method" ? binding.method : member?.property.name
+    if (method === undefined) return
+    const owner = hook.includeSite ? reductionOwner(call, ancestors, bindings, method === "maybe") : undefined
+    if (method === "spawn") {
+      spawns.add(call)
+      const body = call.arguments[1]
+      if (body && isFunctionNode(body)) addCaller(body, owner)
     }
-
-    const { object, property } = callee
-
-    if (object.type !== "Identifier" || !receivers.has(object.name)) {
-      return
+    const mark = (site: Identifier) => {
+      // The guest reserves -3 for an incomplete control position. Keep the
+      // actual source line for traces even when a visit must be skipped.
+      const position = owner && reducible.has(owner) ? site.start : -3
+      return `(${site.loc?.start.line ?? 0}${hook.includeSite ? `,${position}` : ""})`
     }
-
-    if (property.type !== "Identifier" || !methods.has(property.name)) {
-      return
-    }
-
-    const body = call.arguments[1]
-    if (property.name === "spawn" && body && isFunctionNode(body)) roots.add(body)
-    // -3 is reserved by the kernel for an incomplete control position.
-    const site = hook.includeSite && !canReduce(call, ancestors, roots) ? -3 : property.start
-    const line = property.loc?.start.line
-    const end = object.loc?.end
-
-    if (line !== undefined && end !== undefined) {
-      edits.push({
-        start: object.end,
-        end: object.end,
-        text: `.${hook.hook}(${line}${hook.includeSite ? `,${site}` : ""})`,
-        line: end.line,
-        column: end.column,
-      })
+    if (callee.type === "Identifier" && binding?.kind === "method") {
+      const renamed = callee.name !== binding.method
+      sites.push(() =>
+        push(
+          callee.start,
+          renamed ? callee.end : callee.start,
+          `${binding.hook}${mark(callee)}.${renamed ? binding.method : ""}`,
+          callee.loc?.start
+        )
+      )
+    } else if (member !== undefined) {
+      const { object, property, optional } = member
+      sites.push(() =>
+        push(object.end, object.end, `${optional ? "?" : ""}.${hook.hook}${mark(property)}`, object.loc?.end)
+      )
     }
   }
 
-  const scoped = (outer: ReadonlySet<string>, names: readonly string[]) => {
-    const bindings = new Set(outer)
+  const apiMethodOf = (node: AnyNode, bindings: Bindings) => {
+    if (node.type !== "MemberExpression" || node.computed) return undefined
+    const { object, property, optional } = node
+
+    return object.type === "Identifier" &&
+      bindings.get(object.name)?.kind === "api" &&
+      property.type === "Identifier" &&
+      methods.has(property.name)
+      ? { object, property, optional }
+      : undefined
+  }
+
+  /** The local names a pattern gives to API methods. A default or nested pattern could bind something else. */
+  const methodsIn = (pattern: ObjectPattern, fixed: boolean): [string, string][] =>
+    pattern.properties.flatMap((property): [string, string][] => {
+      if (property.type === "RestElement" || property.computed || property.value.type !== "Identifier") return []
+      const { key, value } = property
+      const method = key.type === "Identifier" ? key.name : key.type === "Literal" ? String(key.value) : ""
+
+      return methods.has(method) && (fixed || !reassigned(value.name)) ? [[value.name, method]] : []
+    })
+
+  const bindMethods = (bindings: Bindings, names: readonly [string, string][]) => {
+    const at = nextHook()
+    for (const [name, method] of names) bindings.set(name, { kind: "method", method, hook: at })
+    return at
+  }
+
+  const follow = (declaration: VariableDeclaration, bindings: Bindings) => {
+    if (followed.has(declaration) || (declaration.kind !== "const" && declaration.kind !== "let")) return
+    followed.add(declaration)
+    const fixed = declaration.kind === "const"
+
+    for (const { id, init, end, loc } of declaration.declarations) {
+      if (init === null || init === undefined) continue
+      const source = init.type === "Identifier" ? bindings.get(init.name) : undefined
+      let api = init.type === "Identifier" && source?.kind === "api" ? init.name : undefined
+      let names: [string, string][] = []
+
+      if (id.type === "Identifier") {
+        if (!fixed && reassigned(id.name)) continue
+        const member = apiMethodOf(init, bindings)
+
+        if (source?.kind === "api" || source?.kind === "method") {
+          bindings.set(id.name, source)
+        } else if (member !== undefined && !member.optional) {
+          api = member.object.name
+          names = [[id.name, member.property.name]]
+        } else if (fixed) {
+          bindings.set(id.name, isFunctionNode(init) ? { kind: "helper", fn: init } : { kind: "constant" })
+        }
+      } else if (id.type === "ObjectPattern" && api !== undefined) {
+        names = methodsIn(id, fixed)
+      }
+
+      if (names.length > 0) push(end, end, `,${bindMethods(bindings, names)}=${api}.${hook.hook}`, loc?.end)
+    }
+  }
+
+  const scoped = (outer: Bindings, names: readonly string[]) => {
+    const bindings = new Map(outer)
     for (const name of names) bindings.delete(name)
     return bindings
   }
 
-  const visitSwitch = (node: SwitchStatement, outer: Set<string>) => {
+  // Follow a block's aliases first, so functions declared above them are marked too.
+  const block = (outer: Bindings, statements: readonly Statement[]) => {
+    const bindings = scoped(outer, lexicalNamesIn(statements))
+    for (const statement of statements) {
+      if (statement.type === "VariableDeclaration") follow(statement, bindings)
+      if (statement.type === "FunctionDeclaration") bindings.set(statement.id.name, { kind: "helper", fn: statement })
+    }
+    return bindings
+  }
+
+  const visitSwitch = (node: SwitchStatement, outer: Bindings) => {
     visit(node.discriminant, outer)
-    const bindings = scoped(outer, lexicalNamesIn(node.cases.flatMap((item) => item.consequent)))
+    const bindings = block(
+      outer,
+      node.cases.flatMap((item) => item.consequent)
+    )
     for (const item of node.cases) visit(item, bindings)
   }
 
-  const visitFunction = (fn: FunctionNode, outer: Set<string>, isEntry = false): void => {
+  const visitFunction = (fn: FunctionNode, outer: Bindings, isEntry = false): void => {
     const bindings = isEntry ? outer : scoped(outer, ownNamesOf(fn))
+    if (!isEntry && fn.type === "FunctionExpression" && fn.id) bindings.set(fn.id.name, { kind: "helper", fn })
     for (const param of isEntry ? fn.params.slice(1) : fn.params) visit(param, bindings)
     visit(fn.body, isEntry ? bindings : scoped(bindings, varNamesIn(fn.body)))
   }
 
-  const visit = (node: AnyNode, outer: Set<string>): void => {
+  const visit = (node: AnyNode, outer: Bindings): void => {
     if (node.type === "CallExpression") instrument(node, outer)
+    if (hook.includeSite && node.type === "Identifier") noteReference(node, outer)
     ancestors.push(node)
     visitChildren(node, outer)
     ancestors.pop()
   }
 
-  const visitChildren = (node: AnyNode, outer: Set<string>): void => {
+  const visitChildren = (node: AnyNode, outer: Bindings): void => {
     if (isFunctionNode(node)) return visitFunction(node, outer)
     if (node.type === "SwitchStatement") return visitSwitch(node, outer)
+    // The head of a `for` loop. Statements were followed with their block.
+    if (node.type === "VariableDeclaration") follow(node, outer)
 
-    // A const alias is stable. Mutable bindings could be reassigned to unrelated objects.
-    if (node.type === "VariableDeclaration" && node.kind === "const") {
-      for (const declaration of node.declarations) {
-        visit(declaration, outer)
-        const { id, init } = declaration
-        if (id.type === "Identifier" && init?.type === "Identifier" && outer.has(init.name)) outer.add(id.name)
-      }
-      return
-    }
-    const names = blockNamesOf(node)
-    const bindings = names.length > 0 ? scoped(outer, names) : outer
+    const bindings =
+      node.type === "BlockStatement"
+        ? block(outer, node.body)
+        : node.type === "StaticBlock"
+          ? block(scoped(outer, varNamesIn(node)), node.body)
+          : scoped(outer, headNamesOf(node))
     for (const child of childrenOf(node)) visit(child, bindings)
   }
 
-  visitFunction(entry, new Set([receiver]), true)
+  const [first] = entry.params
+  const parameter = first?.type === "AssignmentPattern" ? first.left : first
+  const bindings: Bindings = new Map()
 
-  return edits
-}
+  if (parameter?.type === "Identifier") {
+    bindings.set(parameter.name, apiBinding)
+  } else if (parameter?.type === "ObjectPattern") {
+    const names = methodsIn(parameter, false)
 
-export const firstParameterName = (fn: FunctionNode): string | undefined => {
-  const [first] = fn.params
-  const binding = first?.type === "AssignmentPattern" ? first.left : first
+    if (names.length > 0) {
+      const { start, loc } = parameter
+      push(
+        start + 1,
+        start + 1,
+        `${hook.hook}:${bindMethods(bindings, names)},`,
+        loc ? { line: loc.start.line, column: loc.start.column + 1 } : undefined
+      )
+    }
+  }
 
-  return binding?.type === "Identifier" ? binding.name : undefined
+  // Re-entering the model can itself hide a pending completion. Track its
+  // local references just like a helper's, including aliases of the export.
+  const names = entryNames(program, entry)
+  for (const name of names) {
+    if (!bindings.has(name) && !entry.params.some((param) => patternNames(param).includes(name)))
+      bindings.set(name, { kind: "helper", fn: entry })
+  }
+  if (bindings.size > 0) visitFunction(entry, bindings, true)
+  if (!callers.has(entry) && !referencedOutsideEntry(program, entry, names)) reducible.add(entry)
+
+  // Prove every caller safe before marking a helper's sites. A single escape,
+  // recursive cycle, unknown callback or caller in cleanup breaks the proof.
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const [fn, uses] of callers) {
+      if (fn !== entry && !reducible.has(fn) && [...uses].every((owner) => owner && reducible.has(owner))) {
+        reducible.add(fn)
+        changed = true
+      }
+    }
+  }
+  for (const edit of sites) edit()
+  return edits.toSorted((left, right) => left.start - right.start || left.end - right.end)
 }
 
 const functionBindingsOf = (node: TopLevelNode | null | undefined): [string, FunctionNode][] => {
@@ -314,11 +510,66 @@ const functionBindingsOf = (node: TopLevelNode | null | undefined): [string, Fun
   })
 }
 
-export const topLevelFunctions = (program: Program): Map<string, FunctionNode> =>
-  new Map(
-    program.body.flatMap((node) =>
-      node.type === "ExportNamedDeclaration" || node.type === "ExportDefaultDeclaration"
-        ? functionBindingsOf(node.declaration)
-        : functionBindingsOf(node)
+const declarationsIn = (program: Program): (TopLevelNode | null | undefined)[] =>
+  program.body.map((node) =>
+    node.type === "ExportNamedDeclaration" || node.type === "ExportDefaultDeclaration" ? node.declaration : node
+  )
+
+const entryNames = (program: Program, entry: FunctionNode) => {
+  const names = new Set<string>()
+  if (entry.type !== "ArrowFunctionExpression" && entry.id) names.add(entry.id.name)
+  for (const node of declarationsIn(program)) {
+    if (node?.type !== "VariableDeclaration") continue
+    for (const { id, init } of node.declarations) {
+      if (
+        id.type === "Identifier" &&
+        (init === entry || (node.kind === "const" && init?.type === "Identifier" && names.has(init.name)))
+      )
+        names.add(id.name)
+    }
+  }
+  return names
+}
+
+// A top-level helper or a stored callback can also invoke the entry again.
+// Merely defining, aliasing or exporting the entry doesn't call it.
+const referencedOutsideEntry = (program: Program, entry: FunctionNode, names: ReadonlySet<string>) => {
+  const referenced = (node: AnyNode): boolean => {
+    if (node === entry || node.type === "ExportSpecifier") return false
+    if (node.type === "ExportDefaultDeclaration" && node.declaration.type === "Identifier") return false
+    if (
+      node.type === "VariableDeclarator" &&
+      node.id.type === "Identifier" &&
+      names.has(node.id.name) &&
+      (node.init === entry || node.init?.type === "Identifier")
+    )
+      return false
+    if (node.type === "Identifier") return names.has(node.name)
+    return childrenOf(node).some(referenced)
+  }
+  return names.size > 0 && referenced(program)
+}
+
+/** The top-level function a name stands for, through any `const` aliases. */
+export const functionNamed = (program: Program, name: string): FunctionNode | undefined => {
+  const declarations = declarationsIn(program)
+  const functions = new Map(declarations.flatMap(functionBindingsOf))
+  const aliases = new Map(
+    declarations.flatMap((node): [string, string][] =>
+      node?.type === "VariableDeclaration" && node.kind === "const"
+        ? node.declarations.flatMap(({ id, init }): [string, string][] =>
+            id.type === "Identifier" && init?.type === "Identifier" ? [[id.name, init.name]] : []
+          )
+        : []
     )
   )
+
+  let current: string | undefined = name
+  while (current !== undefined && !functions.has(current)) {
+    const next = aliases.get(current)
+    aliases.delete(current)
+    current = next
+  }
+
+  return current === undefined ? undefined : functions.get(current)
+}

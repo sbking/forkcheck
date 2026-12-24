@@ -143,6 +143,75 @@ layer(ForkCheckNodeLayer)("file model modules", (it) => {
     }).pipe(Effect.scoped)
   )
 
+  it.effect("exports every variable in one declaration, live and at its own position", () =>
+    Effect.gen(function* exportLists() {
+      const { write, engine } = yield* project
+      const values = yield* write(
+        "values.ts",
+        [
+          "export const p: number = 1 /* a, b */ , q = 2, // c, d",
+          "  r = (() => 3)()",
+          "export let a, b = 4",
+          "export function set() { a = 9 }",
+          "export const f = (x: number): number => x * 2, g = () => f(3), { h, i: j } = { h: 5, i: 6 }",
+        ].join("\n")
+      )
+      const file = yield* write(
+        "main.ts",
+        [
+          'import { p, q, r, a, b, set, f, g, h, j } from "./values"',
+          "export const s = 7, t = 8",
+          "export default (check: any) => {",
+          "  set()",
+          '  const all = [p, q, r, a, b, f(1), g(), h, j, s, t].join(" ")',
+          '  check.assert(all === "1 2 3 9 4 2 6 5 6 7 8", all)',
+          "}",
+        ].join("\n")
+      )
+      const result = yield* engine.checkFile(file)
+      assert.strictEqual(result.status, "PASS", result.counterexamples[0]?.message)
+
+      yield* write("values.ts", "export const p = 1, q = (null as any).field")
+      const error = yield* Effect.flip(engine.checkFile(file))
+      // The missing names are reported first, so import only what is there.
+      assert.instanceOf(error, UnsupportedImportError)
+      yield* write("main.ts", 'import { p } from "./values"\nexport default () => p')
+      const located = yield* Effect.flip(engine.checkFile(file))
+      assert.instanceOf(located, GuestExecutionError)
+      assert.deepStrictEqual(located.modelLocation, { file: values, line: 1, column: 25 })
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("resolves . and .. to a directory index, even beside a file with the directory's name", () =>
+    Effect.gen(function* directoryImports() {
+      const { write, engine } = yield* project
+      yield* write("area.ts", 'export const name = "sibling file"')
+      yield* write("index.ts", 'export const name = "root"')
+      yield* write("area/index.ts", 'export const name = "area"')
+      const body = 'export default (check: any) => check.assert(a + b === "area root", a + b)'
+      for (const [here, up] of [
+        [".", ".."],
+        ["./", "../"],
+        ["../area/.", "./.."],
+      ]) {
+        const source = `import { name as a } from "${here}"\nimport { name as root } from "${up}"\nconst b = " " + root\n${body}`
+        const result = yield* engine.checkFile(yield* write("area/main.ts", source))
+        assert.strictEqual(result.status, "PASS", `${here}: ${result.counterexamples[0]?.message}`)
+      }
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("refuses using in an imported file and points at it", () =>
+    Effect.gen(function* importedUsing() {
+      const { write, engine } = yield* project
+      const helper = yield* write("helper.ts", "export function hold(lease: any) {\n  using held = lease\n}")
+      const file = yield* write("main.ts", 'import { hold } from "./helper"\nexport default () => hold(null)')
+      const error = yield* Effect.flip(engine.checkFile(file))
+      assert.instanceOf(error, ModelSyntaxError)
+      assert.deepStrictEqual(error.location, { file: helper, line: 2, column: 2 })
+    }).pipe(Effect.scoped)
+  )
+
   it.effect("rejects unused runtime imports at any depth, including missing named exports", () =>
     Effect.gen(function* badImport() {
       const { write, engine } = yield* project

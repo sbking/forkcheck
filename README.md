@@ -100,7 +100,9 @@ npx forkcheck show fencing-lock --variant fixed
 
 Both deposits can read zero, so the second write can erase the first. Use `balance = credit(balance, 10)` at the write to model an atomic update. Verify that the actual storage operation provides that guarantee.
 
-File checks and replays resolve static relative imports such as `./bank`, `./bank.ts`, `../fees`, and directory indexes. The `./bank.js` import above falls back to `bank.ts` when there is no JavaScript file. ForkCheck erases type-only imports.
+File checks and replays resolve static relative imports such as `./bank`, `./bank.ts`, `../fees`, and directory indexes, including `.` and `..`. The `./bank.js` import above falls back to `bank.ts` when there is no JavaScript file. ForkCheck erases type-only imports.
+
+You can destructure the parameter, as in `({ spawn, join }: CheckAPI)`, or give it or one of its methods another name. Traces still show the line of each call, and the same `stateKey` rules apply. ForkCheck can't follow the API into a helper outside the default export, a property such as `ctx.check`, a variable you reassign, or a model wrapped in another function. Calls made that way work, but they have no line number and never merge states.
 
 ## CheckAPI at a glance
 
@@ -144,11 +146,15 @@ The two VMs count live objects differently. Large runs can hit a VM resource lim
 
 For a finite graph, register one pure reader such as `check.stateKey(() => [step, ones])`. **Equal keys must imply identical future behavior.** Include all relevant locals, inputs, loop positions and caller state. Save a consumed value like `queue.pop()` in a variable and include it until the calculation finishes. Test a known bug before trusting a reduction.
 
-ForkCheck adds the call site, actor suspension sites, statuses, daemon flags, captured locals, random cursor and the order in which waiting predicates run. At choices it includes the ordered list of primitive options. It skips automatic visits in cleanup, helpers with unknown callers, expressions with pending operands, and choices with object or opaque options. It also waits for predicates, projections, watchers and verdicts to finish. `metrics.unknownSiteSkips` counts visits skipped for missing source positions. Call methods directly on the model parameter to make their positions visible. `metrics.unsafeStateSkips` counts other visits skipped for incomplete control state or opaque data.
+ForkCheck adds the call site, actor suspension sites, statuses, daemon flags, captured locals, random cursor and the order in which waiting predicates run. At a choice, ForkCheck encodes the ordered options and your projection together. If an option is the same object as a value in the key, replacing it with an equal copy changes the key. An option that can't be encoded, such as a function, causes ForkCheck to skip that visit.
+
+A local function declaration or a function assigned to a `const` inside the default export can use automatic reduction when every reference is a direct call or an actor body and every caller is safe to reduce. **Include the helper's arguments and the caller's position in your key whenever they affect what happens next.** Two calls to `worker(id)` can reach the same line inside the helper with different work left to do.
+
+ForkCheck skips automatic visits during `finally`, in expressions with pending operands it can't account for, and in helpers with uncertain callers, including helpers passed around as values. It also skips sites in a model that can call itself again. This protection applies while an actor or join is suspended there. It waits for predicates, projections, watchers and verdicts to finish. `metrics.unknownSiteSkips` counts visits skipped for missing source positions. `metrics.unsafeStateSkips` counts other visits skipped for incomplete control state or opaque data.
 
 For `check.dedup(key)`, supply the **whole** key. Distinguish the actor, the position in its work and all other state that affects the future. For example, a publisher about to yield and a reader about to consume can see the same queue. Give those checkpoints distinct tags even if both include every queue field.
 
-Use acyclic plain objects, arrays, Maps, Sets and primitive data. Keys preserve shared references within one projection, own property order, attributes and extensibility. Include identity comparisons explicitly if they involve objects outside the projection. Different insertion orders can multiply the number of states. If a dictionary represents only membership, `Object.keys(members).sort()` lets those orders merge. Accessors, functions, symbol values and custom prototypes are unsupported in keys.
+Use acyclic plain objects, arrays, Maps, Sets and primitive data. Keys preserve shared references within one projection, own property order, attributes and extensibility. Include identity comparisons explicitly if they involve objects outside the projection. Different insertion orders can multiply the number of states. If a dictionary represents only membership, `Object.keys(members).sort()` lets those orders merge. Accessors, functions, symbol values, unique symbol keys and custom prototypes are unsupported in keys.
 
 `metrics.statesVisited` counts distinct keys and `metrics.dedupPruned` counts duplicate visits. A shorter path may reopen a state with more depth left. Replay bypasses deduplication. `treeOverflow: true` means the recording hit `maxTreeNodes` even if the search finished. In `expandPrefix` and `inspectPath`, a fork with `maxAsyncBranches` lists only part of its schedules. Check `bounds` for cutoffs even before the requested prefix.
 
@@ -159,7 +165,7 @@ A failed assertion or prune ends the branch even if a `finally` block returns. I
 | 0 | PASS within the model |
 | 1 | A counterexample was found |
 | 2 | TRUNCATED by a budget or VACUOUS because all paths were discarded by assumptions |
-| 3 | Invalid input, configuration, or execution error |
+| 3 | Invalid input, configuration, or execution error, including a crash or a long flag written with one dash |
 
 Investigate `VACUOUS` before opting in to `--allow-vacuous`. Closing a finite cycle by deduplication alone can legitimately produce `PASS` with zero completions.
 
@@ -182,7 +188,19 @@ if (failure) await replayFile("model.ts", failure.decisions)
 
 ## Scope and limits
 
-ForkCheck runs pure JS and erasable TypeScript in a confined ForkScript VM. Keep the exported function synchronous. Use `exploreAsync` for real Promise scheduling and `spawn` with `yield` for explicit boundaries. Numeric and string enums work. Base class declarations can use private instance fields with literal initializers and direct field access. Use a WeakMap for more complex private state and plain objects for namespaces. There are no host I/O calls, dynamic module loading, or external npm runtime imports. Stub storage, time, and network effects with explicit state and choices. Relative modules may refer to each other through deferred reads, such as mutually recursive functions. Avoid reading cyclic exports during initialization. Source strings and browser checks have no filesystem resolver.
+ForkCheck runs pure JS and erasable TypeScript in a confined ForkScript VM. Keep the exported function synchronous. Use `exploreAsync` for real Promise scheduling and `spawn` with `yield` for explicit boundaries. Numeric and string enums work. Base class declarations can use private instance fields with literal initializers and direct field access. Use a WeakMap for more complex private state and plain objects for namespaces. `using` and `await using` are refused because the VM would never dispose the value. Release it in a `finally` block. There are no host I/O calls, dynamic module loading, or external npm runtime imports. Stub storage, time, and network effects with explicit state and choices. Relative modules may refer to each other through deferred reads, such as mutually recursive functions. Avoid reading cyclic exports during initialization. Source strings and browser checks have no filesystem resolver.
+
+### Where results differ from JavaScript
+
+ForkScript behaves differently from JavaScript in a few places. Each one can turn a failure into a pass, or a pass into a failure.
+
+| In a model | JavaScript | ForkCheck | Do this instead |
+| --- | --- | --- | --- |
+| `[3, 10, 2].sort()` or `toSorted()` on numbers or BigInts | Compares them as text: 10, 2, 3 | Compares them as numbers: 2, 3, 10 | Pass a comparator, such as `(a, b) => a - b`. If your real code has none, use `(a, b) => String(a) < String(b) ? -1 : 1` in the model to see what it does. |
+| A comparator that returns a boolean, such as `(a, b) => a > b` | Usually leaves the order as it was | Sorts | Return a negative number, zero or a positive number. Check your real code for the same mistake. |
+| A Promise given an object whose `then` is a getter | Runs the getter at once | Runs the getter in a later Promise job | Use an ordinary `then` method. To model a value read at a certain moment, copy it into a variable first. |
+| `Promise.race([])` | Stays pending forever | Rejects with a `TypeError` | Don't race an empty list. To model a reply that never comes, leave it out of the race. |
+| Two actors looping with `for...of` over one built-in iterator, such as `jobs.values()`, that pause inside the loop | Each item goes to one actor | Items can be handled twice | Share the array and an index, or call `next()` yourself. |
 
 Objects cannot refer back to themselves, including through other objects. Use IDs for back references, such as a child’s `parentId`.
 
@@ -190,7 +208,7 @@ A pass covers only the actors, faults, and boundaries you modeled. Check that as
 
 ## Optional Rust runner
 
-The default `--vm auto` prefers the native runner. It announces a fallback to TypeScript if discovery or launch fails. Errors after launch surface directly. Text and JSON results identify the VM used. Use `--vm ts` to force TypeScript or `--vm rust` to require Rust. To build locally, first check out the sibling repository described under [Development](#development), then run these commands in the repository root.
+The default `--vm auto` prefers the native runner. It announces a fallback to TypeScript if the runner is missing or can't start, for example because it is damaged or built for another system. Errors after that surface directly. With `--vm rust`, a runner that can't start exits with code 3. Text and JSON results identify the VM used. Use `--vm ts` to force TypeScript or `--vm rust` to require Rust. To build locally, first check out the sibling repository described under [Development](#development), then run these commands in the repository root.
 
 ```sh
 pnpm run build:rust
@@ -200,7 +218,7 @@ npx forkcheck scenario fencing-lock --variant fixed --vm rust
 
 The equivalent Cargo command is `cargo build --release --locked --manifest-path rust-runner/Cargo.toml`. ForkCheck checks `FORKCHECK_RUST_RUNNER` first, then the optional `@forkcheck/runner-<platform>-<arch>` package, bundled `bin/`, the repository’s release binary, and `forkcheck-rust-runner` on `PATH`.
 
-Run `pnpm run pack:runner` on each target to build its platform-specific npm tarball. To test both local tarballs, pass the main package and runner archives to `pnpm run test:packed` in that order.
+Run `pnpm run pack:runner` on each target to build its platform-specific npm tarball. On Linux this needs `rustup`, and builds a static program that runs on any distribution. To test both local tarballs, pass the main package and runner archives to `pnpm run test:packed` in that order.
 
 ## Development
 

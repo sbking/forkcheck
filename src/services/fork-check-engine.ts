@@ -13,14 +13,22 @@ import type { CheckError, SourceChecks } from "./source-check-engine.ts"
 
 const candidates = (path: Path.Path, importer: string, specifier: string): readonly string[] => {
   const file = path.resolve(path.dirname(importer), specifier)
+  const index = [path.join(file, "index.ts"), path.join(file, "index.js")]
+
+  // As in Node and TypeScript, `.` and `..` name a directory, even beside a file with the same name.
+  if (/(?:^|\/)\.{1,2}$/u.test(specifier)) {
+    return index
+  }
+
+  if (specifier.endsWith("/")) {
+    return [...index, `${file}.ts`, `${file}.js`]
+  }
 
   if (file.endsWith(".js")) {
     return [file, `${file.slice(0, -3)}.ts`]
   }
 
-  return file.endsWith(".ts")
-    ? [file]
-    : [`${file}.ts`, `${file}.js`, path.join(file, "index.ts"), path.join(file, "index.js")]
+  return file.endsWith(".ts") ? [file] : [`${file}.ts`, `${file}.js`, ...index]
 }
 
 const moduleResolver = (fs: FileSystem.FileSystem, path: Path.Path) => {

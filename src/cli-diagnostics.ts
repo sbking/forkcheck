@@ -1,11 +1,22 @@
-import { Effect, FileSystem, Function, Match, Predicate } from "effect"
+import { Data, Effect, FileSystem, Function, Match, Predicate } from "effect"
 
 import type { ModelFileError } from "./domain/errors/model-file-error.ts"
 import type { UnknownModelError } from "./domain/errors/unknown-model-error.ts"
 import type { SourceLocation } from "./runtime/source-location.ts"
 import type { CheckError } from "./services/source-check-engine.ts"
 
-export type CliFailure = CheckError | ModelFileError | UnknownModelError
+/** A crash inside ForkCheck itself. It must never look like a verdict on the model. */
+export class UnexpectedError extends Data.TaggedError("UnexpectedError")<{
+  readonly message: string
+  readonly cause: unknown
+}> {
+  static of(cause: unknown) {
+    const text = Predicate.isError(cause) ? cause.message : String(cause)
+    return new UnexpectedError({ cause, message: `ForkCheck stopped unexpectedly: ${text}` })
+  }
+}
+
+export type CliFailure = CheckError | ModelFileError | UnknownModelError | UnexpectedError
 
 const safeShellToken = /^[\w./:,-]+$/u
 
@@ -27,6 +38,15 @@ const template = [
   "}",
 ].join("\n")
 
+const cleanupTemplate = [
+  "const lease = acquire()",
+  "try {",
+  "  // work that needs the lease",
+  "} finally {",
+  "  lease.release()",
+  "}",
+].join("\n")
+
 const hintFor = (error: CliFailure): string | undefined => {
   if (error.message.includes("must be synchronous")) {
     return "Keep the exported model and actor bodies synchronous. Use check.exploreAsync(async () => ..., result => ...) to explore Promise schedules, or check.spawn() with check.yield() for explicit actor interleavings."
@@ -40,8 +60,16 @@ const hintFor = (error: CliFailure): string | undefined => {
     return template
   }
 
+  if (Predicate.isTagged(error, "ModelSyntaxError") && error.message.includes("never disposes")) {
+    return cleanupTemplate
+  }
+
   return Match.value(error).pipe(
     Match.tag("MissingModelExportError", () => template),
+    Match.tag(
+      "UnexpectedError",
+      () => "This is a bug in ForkCheck. Please report it at https://github.com/sbking/forkcheck/issues."
+    ),
     Match.tag(
       "ModelSyntaxError",
       () => "Check the highlighted syntax. Use erasable TypeScript such as types, interfaces and annotations."

@@ -4,7 +4,6 @@ import type { ExploreAsyncOptions, SpawnOptions } from "../CheckAPI.ts"
 import { defineActorEffect } from "./effects.ts"
 import {
   encodeKey,
-  optionDomain,
   isPlainObject,
   isThenable,
   prettyOptionValue,
@@ -244,11 +243,6 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
       hooks.skipped?.(false)
       return
     }
-    const domain = options ? optionDomain(options) : undefined
-    if (domain === null) {
-      hooks.skipped?.(false)
-      return
-    }
     const actors =
       frames.length === 0
         ? null
@@ -259,8 +253,12 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
       ? fibers.map(fiber => fiber.frame.actorId)
       : null
     const read = stateReader
-    const data = provisional(() => encodeKey(read(), guard.fatal))
-    visit(JSON.stringify([kind, site, activeJoin, label, domain, actors, queue, Fx.randomState(), data]))
+    const data = provisional(() => encodeKey(read(), guard.fatal, options))
+    if (data === null) {
+      hooks.skipped?.(false)
+      return
+    }
+    visit(JSON.stringify([kind, site, activeJoin, label, actors, queue, Fx.randomState(), data]))
   }
 
   const noteActor = (actor: string) => {

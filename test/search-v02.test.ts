@@ -104,6 +104,69 @@ for (const vm of vms) {
       assert.deepEqual((await replay(broken, failure.decisions, { vm })).counterexamples, [failure])
     }, 15000)
 
+    it("closes the graph for two workers sharing one body", async () => {
+      const run = await checkSource(
+        model(`
+        const pc = [0, 0], got = [0, 0]
+        let lock = false
+        c.stateKey(() => [pc, got, lock])
+        function worker(id) {
+          while (true) {
+            pc[id] = 1; c.waitUntil(() => !lock); lock = true
+            pc[id] = 2; c.yield("critical"); got[id] = (got[id] + 1) % 3; lock = false
+            pc[id] = 3; c.yield("rest")
+          }
+        }
+        for (const id of [0, 1]) c.spawn("w" + id, () => worker(id), { daemon: true })
+        c.join()
+      `),
+        { vm, maxBranches: 100 }
+      )
+      assert.equal(run.status, "PASS")
+      assert.equal(run.metrics.branches, 72)
+    })
+
+    it("merges equal lists of object moves within the branch budget", async () => {
+      const run = await checkSource(
+        model(`
+        let a = 0, b = 0
+        c.stateKey(() => [a, b])
+        while (true) {
+          const moves = [{ kind: "incA" }, { kind: "incB" }].filter(m => (m.kind === "incA" ? a : b) < 9)
+          if (!moves.length) return
+          const m = c.choose("next", moves)
+          if (m.kind === "incA") a++; else b++
+        }
+      `),
+        { vm, maxBranches: 100 }
+      )
+      assert.equal(run.status, "PASS")
+      assert.equal(run.metrics.branches, 82)
+    })
+
+    it("follows direct calls to local helpers and named actor bodies through API aliases", async () => {
+      const run = await checkSource(
+        model(`
+        const api = c
+        const { spawn: start, choose: pick } = api
+        const n = [0, 0]
+        c.stateKey(() => n)
+        const advance = () => {
+          const next = ["0 step", "1 step"].filter(m => n[Number(m[0])] < 6)
+          if (!next.length) return false
+          n[+pick("next", next).split(" ")[0]]++
+          return true
+        }
+        function worker() { while (advance()) {} }
+        start("actor", worker)
+      `),
+        { vm, maxBranches: 50 }
+      )
+      assert.equal(run.status, "PASS")
+      assert.equal(run.metrics.branches, 37)
+      assert.equal(run.metrics.unsafeStateSkips, 0)
+    })
+
     for (const [name, join, action] of [
       ["step", "c.join()", 'c.step("done")'],
       ["destructured join", "join()", 'c.step("done")'],
@@ -233,6 +296,40 @@ for (const vm of vms) {
         c.assert(false, "continued")
       `,
       ],
+      [
+        "a join through a method alias",
+        `
+        const { join: finish, step } = c
+        c.stateKey(() => 0)
+        c.spawn("worker", () => step("inside"))
+        try { if (!c.maybe("commit")) return } finally { finish() }
+        c.assert(false, "continued")
+      `,
+      ],
+      [
+        "a return through a chain of helpers with a second safe caller",
+        `
+        const { step: tick } = c
+        const run = () => tick("inside")
+        function cleanup() { run() }
+        c.stateKey(() => 0)
+        try { if (!c.maybe("commit")) return } finally { cleanup() }
+        run()
+        c.assert(false, "continued")
+      `,
+      ],
+      [
+        "a return through an escaped helper",
+        `
+        const tick = c.step
+        function cleanup() { tick("inside") }
+        const callbacks = [cleanup]
+        c.stateKey(() => 0)
+        try { if (!c.maybe("commit")) return } finally { callbacks[0]() }
+        cleanup()
+        c.assert(false, "continued")
+      `,
+      ],
       ...["break", "continue"].map(
         (jump) =>
           [
@@ -252,6 +349,38 @@ for (const vm of vms) {
         const run = await checkSource(source, { vm })
         expect(run.counterexamples).toMatchObject([{ message: "continued", decisions: [1] }])
         assert.deepEqual((await replay(source, [1], { vm })).counterexamples, run.counterexamples)
+      })
+    }
+
+    it("keeps the left side of a compound assignment while a join runs", async () => {
+      const source = model(`
+        const { join: finish } = c
+        let n = "A"
+        c.stateKey(() => n)
+        if (c.maybe("first")) n = "B"
+        c.spawn("writer", () => { n = ""; c.step("reset") })
+        n += finish()
+        c.assert(n !== "Bundefined", "lost")
+      `)
+      expect((await checkSource(source, { vm })).counterexamples).toMatchObject([{ message: "lost", decisions: [1] }])
+    })
+
+    for (const [entry, tail, invoke] of [
+      ["export default function model(c, inner = false)", "", "model(c, true)"],
+      ["const model = (c, inner = false) =>", "const again = model; export default again", "again(c, true)"],
+      ["export default function model(c, inner = false)", "function cleanup(c) { model(c, true) }", "cleanup(c)"],
+    ]) {
+      it(`keeps a pending return when cleanup re-enters via ${invoke}`, async () => {
+        const source = `${entry} {
+          if (inner) { c.step("cleanup"); return }
+          c.stateKey(() => 0)
+          try { if (!c.maybe("first")) return } finally { ${invoke} }
+          c.assert(false, "continued")
+        }
+        ${tail}`
+        expect((await checkSource(source, { vm })).counterexamples).toMatchObject([
+          { message: "continued", decisions: [1] },
+        ])
       })
     }
 
@@ -306,6 +435,16 @@ for (const vm of vms) {
         [1, 1],
       ],
       [
+        "a pending operand across a helper call",
+        'const { maybe: flip } = c; const fee = () => flip("fee"); const q=[]; c.stateKey(() => q); q.push(c.choose("n",[0,1])); const total=q.pop()+fee(); c.assert(total<2,"lost")',
+        [1, 1],
+      ],
+      [
+        "a pending operand at an aliased method",
+        'const api=c, flip=api.maybe; c.stateKey(() => 0); const n=flip("one")+flip("two"); c.assert(n<2,"lost")',
+        [1, 1],
+      ],
+      [
         "two inline choices",
         'c.stateKey(() => 0); c.assert(Number(c.maybe("a"))+Number(c.maybe("b"))<2,"lost")',
         [1, 1],
@@ -333,8 +472,24 @@ for (const vm of vms) {
       })
     }
 
+    for (const option of ["() => bit", "{get flag() { throw 'accessed' }}", "Object.create({})"]) {
+      it(`skips an opaque option without invalidating the projection: ${option}`, async () => {
+        const source = model(`
+          const bit = c.maybe("bit")
+          c.stateKey(() => 0)
+          c.choose("next", [${option}])
+          c.assert(!bit, "lost")
+        `)
+        const run = await checkSource(source, { vm })
+        expect(run.counterexamples).toMatchObject([{ message: "lost", decisions: [1] }])
+        assert.equal(run.metrics.unsafeStateSkips, 2)
+      })
+    }
+
     it("reports skipped stateKey visits at unknown positions", async () => {
-      const result = await checkSource(model('c.stateKey(() => 0); const {step}=c; step("a"); step("b")'), { vm })
+      const result = await checkSource(model('c.stateKey(() => 0); const obj={c}; obj.c.step("a"); obj.c.step("b")'), {
+        vm,
+      })
       assert.equal(result.metrics.unknownSiteSkips, 2)
       assert.include(formatResult(result), "source position was unknown")
     })

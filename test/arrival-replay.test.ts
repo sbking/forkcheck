@@ -76,7 +76,7 @@ const random = `export default c => {
 for (const vm of vms) {
   describe(`${vm} arrival and reduction invariants`, () => {
     for (const [name, body, error] of [
-      ["fallback site", 'const {step} = c; step("same"); step("same"); c.assert(false, "reached")', "reached"],
+      ["fallback site", 'const {c: d} = {c}; d.step("same"); d.step("same"); c.assert(false, "reached")', "reached"],
       [
         "daemon",
         'const daemon = !c.maybe("ordinary"); c.spawn("worker", () => c.waitUntil(() => false), {daemon}); c.join()',

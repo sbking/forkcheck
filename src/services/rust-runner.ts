@@ -1,6 +1,20 @@
 import { createRequire } from "node:module"
 
-import { Config, Context, Duration, Effect, FileSystem, Layer, Match, Option, Path, Schema, Stream } from "effect"
+import {
+  Config,
+  Context,
+  Duration,
+  Effect,
+  FileSystem,
+  Layer,
+  Match,
+  Option,
+  Path,
+  Predicate,
+  Result,
+  Schema,
+  Stream,
+} from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 
 import { RustRunnerError } from "../domain/errors/rust-runner-error.ts"
@@ -119,6 +133,14 @@ const checkBinary = Effect.fn("RustRunner.checkBinary")(function* checkBinary(
   return yield* fs.access(binary, { readable: true }).pipe(Effect.mapError((cause) => unreadableBinary(binary, cause)))
 })
 
+// What the Linux program loader prints, on glibc and musl, when it can't start a program.
+const loaderFailure =
+  /version [`'][^\n]+' not found|error while loading shared libraries:|Error loading shared library|Error relocating /u
+
+// STATUS_INVALID_IMAGE_FORMAT, STATUS_DLL_NOT_FOUND, STATUS_ORDINAL_NOT_FOUND and STATUS_ENTRYPOINT_NOT_FOUND. The
+// Windows loader reports a failure through the exit code alone.
+const windowsLoaderCodes: ReadonlySet<number> = new Set([0xc000007b, 0xc0000135, 0xc0000138, 0xc0000139])
+
 const readOutput = Effect.fnUntraced(function* readOutput<E>(
   stream: Stream.Stream<Uint8Array, E>,
   channel: "stdout" | "stderr",
@@ -184,11 +206,23 @@ export class RustRunner extends Context.Service<
             })
           )
           .pipe(
-            Effect.mapError((cause) =>
-              Match.value(cause.reason).pipe(
-                Match.tag("PermissionDenied", () => unreadableBinary(binary, cause)),
-                Match.orElse(() => new RustRunnerError({ reason: "SpawnFailed", message: cause.message, cause }))
+            // Node throws some launch failures, such as a file that isn't a program, instead of emitting them.
+            Effect.catchDefect((cause) =>
+              Effect.fail(
+                new RustRunnerError({
+                  reason: "SpawnFailed",
+                  message: `Can't start ${binary}: ${Predicate.isError(cause) ? cause.message : String(cause)}`,
+                  cause,
+                })
               )
+            ),
+            Effect.mapError((cause) =>
+              cause instanceof RustRunnerError
+                ? cause
+                : Match.value(cause.reason).pipe(
+                    Match.tag("PermissionDenied", () => unreadableBinary(binary, cause)),
+                    Match.orElse(() => new RustRunnerError({ reason: "SpawnFailed", message: cause.message, cause }))
+                  )
             )
           )
 
@@ -196,11 +230,21 @@ export class RustRunner extends Context.Service<
           {
             stdout: readOutput(handle.stdout, "stdout", options.maxStdoutBytes ?? MAX_STDOUT_BYTES),
             stderr: readOutput(handle.stderr, "stderr", options.maxStderrBytes ?? MAX_STDERR_BYTES),
-            exitCode: handle.exitCode,
+            // A signal leaves no exit code, but stderr can still explain it.
+            exit: Effect.result(handle.exitCode),
           },
           { concurrency: "unbounded" }
         )
       }, Effect.scoped)
+
+      // macOS kills a damaged or incompatible program as it launches, which looks the same as a kill in mid-search.
+      const canRun = run(JSON.stringify({ source: "return 1", options: { timeoutMs: 1000 } }), {
+        timeout: HANG_GRACE,
+      }).pipe(
+        Effect.timeout(HANG_GRACE),
+        Effect.map(({ exit }) => Result.isSuccess(exit)),
+        Effect.orElseSucceed(() => false)
+      )
 
       const execute = Effect.fn("RustRunner.execute")(function* execute(program: string, options: RustExecuteOptions) {
         yield* checkBinary(fs, binary)
@@ -227,15 +271,37 @@ export class RustRunner extends Context.Service<
           })
         )
 
-        if (output.exitCode !== ChildProcessSpawner.ExitCode(0)) {
+        const { exit, stderr, stdout } = output
+        const exitCode = Result.isSuccess(exit) ? exit.success : undefined
+
+        if (exitCode !== ChildProcessSpawner.ExitCode(0)) {
+          if (stdout === "" && (loaderFailure.test(stderr) || windowsLoaderCodes.has(Number(exitCode)))) {
+            return yield* new RustRunnerError({
+              reason: "SpawnFailed",
+              message: `This system can't load ${binary}: ${stderr.trim() || `exit code ${exitCode}`}`,
+              cause: { exitCode, stderr },
+            })
+          }
+
+          if (Result.isFailure(exit)) {
+            const { cause } = exit.failure
+            const message = [Predicate.isError(cause) ? cause.message : exit.failure.message, stderr.trim()]
+              .filter((text) => text !== "")
+              .join(" ")
+
+            return yield* (yield* canRun)
+              ? new RustRunnerError({ reason: "TransportFailed", message: `Rust runner stopped. ${message}`, cause })
+              : new RustRunnerError({ reason: "SpawnFailed", message: `Can't run ${binary}. ${message}`, cause })
+          }
+
           return yield* new RustRunnerError({
             reason: "ExitedAbnormally",
-            message: `Rust runner exited ${output.exitCode}: ${output.stderr.trim()}`,
-            cause: { exitCode: output.exitCode, stderr: output.stderr },
+            message: `Rust runner exited ${exitCode}: ${stderr.trim()}`,
+            cause: { exitCode, stderr },
           })
         }
 
-        const result = yield* decodeRunnerOutput(output.stdout).pipe(
+        const result = yield* decodeRunnerOutput(stdout).pipe(
           Effect.mapError((cause) => new RustRunnerError({ reason: "MalformedOutput", message: cause.message, cause }))
         )
 

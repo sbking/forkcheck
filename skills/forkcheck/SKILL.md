@@ -17,14 +17,14 @@ Use a small executable model to ask which ordering or fault breaks a specific sa
 
 Exit codes are `0` for `PASS`, `1` for a counterexample, `2` for `TRUNCATED` or `VACUOUS`, and `3` for an error. If every branch hits `check.assume(false)` or `check.prune()`, investigate the assumptions. Use `--allow-vacuous` only when zero completions are intentional.
 
-Choose `--strategy hybrid|dfs|bfs`. The default `hybrid` searches shallow layers first, then switches to depth first to bound memory. Use `bfs` for a shortest path or `dfs` for a narrow frontier. `--vm auto` prefers Rust and falls back to TypeScript. `--max-branches` also sets each `exploreAsync` budget unless you pass a per-call override. A truncated search is inconclusive. Read the reported limit before raising it.
+Choose `--strategy hybrid|dfs|bfs`. The default `hybrid` searches shallow layers first, then switches to depth first to bound memory. Use `bfs` for a shortest path or `dfs` for a narrow frontier. `--vm auto` prefers Rust and falls back to TypeScript if the runner is missing or can't start. Write long flags with two dashes. One dash, as in `-vm`, is an error. `--max-branches` also sets each `exploreAsync` budget unless you pass a per-call override. A truncated search is inconclusive. Read the reported limit before raising it.
 
 ## CheckAPI
 
 - `check.spawn(name, body, { daemon: true })` creates a synchronous actor. Omit the options for ordinary actors. Only use a daemon for a consumer that can legitimately remain blocked.
 - `check.yield(event?, detail?)` suspends the current actor. A plain object captures locals. `check.waitUntil(predicate)` pauses only while the predicate is false. If it already holds, the actor continues immediately. Use `yield()` to give another actor a turn. `check.join()` runs actors before a final assertion. An ordinary actor still blocked at quiescence fails with a deadlock.
 - `check.choose(label, options)` forks over a nonempty list. `check.maybe(label)` tries false and true. `check.assume(condition)` discards impossible branches.
-- `check.stateKey(() => [phase, count])` merges equivalent states at choices, steps, actor turns, and completion. Include every value that can affect future behavior, especially hidden locals and loop positions. An incomplete key can hide bugs. Check a known failing case first. Register the reader once. Keep consumed operands in the projection until the expression finishes. Property order and shared references within a key matter. Use acyclic data without getters. Check `metrics.unknownSiteSkips` for calls whose source positions were unavailable and `metrics.unsafeStateSkips` for skipped visits such as those in cleanup. Replay skips pruning by key.
+- `check.stateKey(() => [phase, count])` merges equivalent states at choices, steps, actor turns, and completion. Include every value that can affect future behavior, especially hidden locals and loop positions. An incomplete key can hide bugs. Check a known failing case first. Register the reader once. Keep consumed operands in the projection until the expression finishes. Use acyclic data without getters. Property order and shared references matter. ForkCheck encodes the ordered options together with the projection and skips the visit if an option cannot be encoded. Include any other relevant identity comparisons in the key. Check `metrics.unknownSiteSkips` for calls whose source positions were unavailable and `metrics.unsafeStateSkips` for skipped visits such as those in cleanup. Replay skips pruning by key.
 - `check.dedup(key)` uses only your key. Include the actor, its position and every other detail needed to distinguish different futures.
 - `check.watch(() => ({ ... }))` snapshots shared state at steps and failures. `check.step(event)` records an event without yielding. `check.locals({ ... })` records actor-local values.
 - `check.assert(condition, message)` fails the current branch. `check.exploreAsync(asyncWork, verdict, { maxBranches, microtaskOrder })` explores Promise schedules. The verdict receives the returned value and schedule and returns `null` for success or a failure message.
@@ -102,7 +102,19 @@ This graph has three reachable states and no terminal state. A `PASS` with `comp
 
 ## Scope
 
-The deterministic, confined VM runs pure JS and erasable TypeScript. File checks support static relative `.ts` and `.js` imports and directory indexes. Source strings and browser workers have no file resolver. Ordinary enums and simple private instance fields are supported. Use plain objects for namespaces. There is no host I/O or external npm runtime loading. Promise exploration covers the modeled microtasks. Represent timers, network arrivals, and process failures explicitly.
+The deterministic, confined VM runs pure JS and erasable TypeScript. File checks support static relative `.ts` and `.js` imports and directory indexes, including `.` and `..`. Source strings and browser workers have no file resolver. Ordinary enums and simple private instance fields are supported. Use plain objects for namespaces and `finally` blocks instead of `using`, which is refused. There is no host I/O or external npm runtime loading. Promise exploration covers the modeled microtasks. Represent timers, network arrivals, and process failures explicitly.
+
+Call the API through the default export's parameter, its destructured methods, or a local alias. Calls in helpers outside the default export, or through a property such as `ctx.check`, have no line number, and `stateKey` never merges states there.
+
+Inside the default export, use a function declaration or a `const` function for a shared helper. Use it only in direct calls or as an actor body. Project any arguments and caller positions that affect what happens next. ForkCheck skips automatic reduction in `finally`, in expressions with unaccounted operands and in helpers with any such caller or an unknown caller. These rules also cover suspended actors and joins. Avoid calling the model recursively, which can disable automatic reduction throughout the model.
+
+The VM differs from JavaScript in ways that can change a verdict:
+
+- Sorting numbers without a comparator is numeric, where JavaScript compares text. Always pass a comparator, and check whether the real code has one.
+- A comparator that returns a boolean sorts, where JavaScript usually leaves the order alone. Return a number.
+- A `then` getter is read in a later Promise job, not when the object is handed over. Use an ordinary `then` method.
+- `Promise.race([])` rejects, where JavaScript waits forever. Don't race an empty list.
+- Two actors that pause inside `for...of` over one shared built-in iterator, such as `list.values()`, can both get the same item. Share an array and an index, or call `next()`.
 
 Objects cannot contain circular references, including two objects pointing to each other. Use IDs for back references.
 

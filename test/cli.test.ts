@@ -214,6 +214,120 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
     }).pipe(Effect.scoped)
   )
 
+  it.effect("refuses a long flag written with one dash and keeps every valid use of one dash", () =>
+    Effect.gen(function* singleDash() {
+      const fs = yield* FileSystem.FileSystem
+      const dir = yield* fs.makeTempDirectoryScoped()
+      const file = `${dir}/bug.ts`
+      yield* fs.writeFileString(file, 'export default c => c.assert(Date.now() === -5, "bug")')
+
+      const typos: Effect.Effect<void, unknown, ChildProcessSpawner.ChildProcessSpawner | Path.Path>[] = []
+
+      for (const [args, message] of [
+        [[file, "-vm", "ts"], "Unrecognized flag: -vm. Did you mean --vm?"],
+        [["-vm", "ts", file], "Did you mean --vm?"],
+        [["check", file, "-max-branches", "500"], "Did you mean --max-branches?"],
+        [[file, "-maxDepth=100"], "Did you mean --max-depth=100?"],
+        [[file, "--max-branches", "-vm", "ts"], "Did you mean --vm?"],
+        [["scenario", "fencing-lock", "-variant", "fixed"], "Did you mean --variant?"],
+        [[file, "-hurry"], "Flags start with two dashes"],
+      ] as const) {
+        typos.push(
+          Effect.map(runCli(args), (typo) => {
+            assert.strictEqual(typo.exitCode, 3, args.join(" "))
+            assert.strictEqual(typo.stdout, "")
+            assert.include(typo.stderr, message)
+          })
+        )
+      }
+
+      const valid = [["-h"], ["-v"], ["-help"], [file, "--vm", "ts", "--now-ms", "-5"]].map((args) =>
+        Effect.map(runCli(args), ({ exitCode }) => assert.strictEqual(exitCode, 0, args.join(" ")))
+      )
+
+      yield* Effect.all([...typos, ...valid], { concurrency: 4 })
+
+      const dashed = yield* runCli(["check", "--vm", "ts", "--", "-bug.ts"])
+      assert.strictEqual(dashed.exitCode, 3)
+      assert.include(dashed.stderr, "ModelFileError")
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("falls back or exits 3 when the runner can't start, and never exits 1 for a passing model", () =>
+    Effect.gen(function* unstartableRunner() {
+      const fs = yield* FileSystem.FileSystem
+      const dir = yield* fs.makeTempDirectoryScoped()
+      const args = ["scenario", "fencing-lock", "--variant", "fixed"]
+
+      const cases = [
+        "",
+        "\u0000\u0001 not a program",
+        "#!/bin/sh\nkill -KILL $$\n",
+        "#!/bin/sh\n/bin/cat >&2 <<'END'\nrunner: version `GLIBC_2.35' not found (required by runner)\nEND\nexit 1\n",
+      ].map((contents, index) =>
+        Effect.gen(function* unstartable() {
+          const file = `${dir}/runner${index}`
+          const env = { FORKCHECK_RUST_RUNNER: file }
+          yield* fs.writeFileString(file, contents)
+          yield* fs.chmod(file, 0o755)
+
+          const [fallback, required, json] = yield* Effect.all(
+            [
+              runCli(args, env),
+              runCli([...args, "--vm", "rust"], env),
+              runCli([...args, "--vm", "rust", "--json"], env),
+            ],
+            { concurrency: "unbounded" }
+          )
+
+          assert.strictEqual(fallback.exitCode, 0, contents)
+          assert.strictEqual(fallback.stderr, "Rust runner unavailable. Using the TypeScript VM.\n", contents)
+          assert.include(fallback.stdout, "VM: ts")
+          assert.strictEqual(required.exitCode, 3, contents)
+          assert.strictEqual(required.stdout, "", contents)
+          assert.include(required.stderr, file)
+          assert.strictEqual(json.exitCode, 3, contents)
+          assert.include(json.stdout, '"status": "ERROR"')
+        })
+      )
+
+      yield* Effect.all(cases, { concurrency: 2 })
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("reports a crash during a check as an error, never as a counterexample", () =>
+    Effect.gen(function* crashes() {
+      const breakSearch = `const write = JSON.stringify
+        JSON.stringify = (value, ...rest) => {
+          if (value?.strategy) throw new Error("boom")
+          return write(value, ...rest)
+        }`
+      const env = { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(breakSearch)}` }
+      const args = ["scenario", "fencing-lock", "--vm", "ts"]
+      const [text, json] = yield* Effect.all([runCli(args, env), runCli([...args, "--json"], env)], { concurrency: 2 })
+      assert.strictEqual(text.exitCode, 3)
+      assert.strictEqual(text.stdout, "")
+      assert.include(text.stderr, "UnexpectedError: ForkCheck stopped unexpectedly: boom")
+      assert.strictEqual(json.exitCode, 3)
+      assert.include(json.stdout, '"status": "ERROR"')
+    })
+  )
+
+  it.effect("exits 3 when ForkCheck itself can't load", () =>
+    Effect.gen(function* brokenInstall() {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const dir = yield* fs.makeTempDirectoryScoped()
+      yield* fs.copy(yield* path.fromFileUrl(new URL("../dist", import.meta.url)), path.join(dir, "dist"))
+      yield* fs.writeFileString(path.join(dir, "package.json"), '{ "type": "module" }')
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+      const handle = yield* spawner.spawn(ChildProcess.make(process.execPath, [path.join(dir, "dist/cli.js"), "list"]))
+      const stderr = yield* Stream.mkString(Stream.decodeText(handle.stderr))
+      assert.strictEqual(Number(yield* handle.exitCode), 3)
+      assert.include(stderr, "ForkCheck stopped unexpectedly")
+    }).pipe(Effect.scoped)
+  )
+
   it.effect("names timeout and live-object budgets and gives flags to raise them", () =>
     Effect.gen(function* resourceFlags() {
       const fs = yield* FileSystem.FileSystem
@@ -223,6 +337,7 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
       const timed = yield* runCli([file, "--timeout-ms", "50"])
       assert.strictEqual(timed.exitCode, 3)
       assert.include(timed.stderr, "timeoutMs=50 (raise with --timeout-ms)")
+      assert.include(timed.stderr, "For partial counts, set a --max-branches")
       for (const vm of process.env.FORKCHECK_REQUIRE_RUST === "1" ? ["ts", "rust"] : ["ts"]) {
         const limited = yield* runCli(["scenario", "fencing-lock", "--vm", vm, "--max-live-objects", "100"])
         assert.include(limited.stderr, `VM: ${vm}`)
@@ -352,6 +467,7 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
         ["async", "export default async function model() {}", "1:16", "check.exploreAsync("],
         ["yield", "export default function model(m) {\n  m.yield()\n}", "2:3", "check.spawn("],
         ["namespace", "namespace A { export const k = 1 }", "1:1", "erasable TypeScript"],
+        ["using", "export default function model() {\n  using lease = null\n}", "2:3", "} finally {"],
         ["missing", "const x = 0", "1:1", "export default function model(check: CheckAPI)"],
       ] as const
 

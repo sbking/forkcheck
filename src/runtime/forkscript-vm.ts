@@ -23,6 +23,9 @@ export const settleForkScriptResult = flow(
   Effect.flatMap(settleVmResult)
 )
 
+// The TypeScript VM uses a Node timer, which fires at once when its delay is longer than this.
+const MAX_TIMER_MS = 2_147_483_647
+
 const limitsOf = ({ timeout, maxOutputBytes, maxLiveObjects }: ExecuteOptions): Runtime.Limits => {
   const limits: Types.Mutable<Runtime.Limits> = {}
 
@@ -30,7 +33,7 @@ const limitsOf = ({ timeout, maxOutputBytes, maxLiveObjects }: ExecuteOptions): 
     const millis = Duration.toMillis(Duration.fromInputUnsafe(timeout))
 
     if (Number.isFinite(millis)) {
-      limits.timeoutMs = Math.max(1, Math.ceil(millis))
+      limits.timeoutMs = Math.min(MAX_TIMER_MS, Math.max(1, Math.ceil(millis)))
     }
   }
 

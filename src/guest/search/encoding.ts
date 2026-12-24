@@ -9,33 +9,24 @@ function primitive(value: unknown): Array<unknown> | null {
   return null
 }
 
-// Object options can alias something outside the list. Never invoke an accessor or
-// guess that two equal-looking objects will make the same choice available.
-export function optionDomain(options: readonly unknown[]): Array<unknown> | null {
-  const domain = []
-  for (let i = 0; i < options.length; i++) {
-    const item = Object.getOwnPropertyDescriptor(options, i)
-    if (!item || !Object.hasOwn(item, "value")) return null
-    const tag = primitive(item.value)
-    if (tag === null) return null
-    domain.push(tag)
-  }
-  return domain
-}
-
 /**
  * Keys describe a graph, unlike the deliberately lossy trace tree below. Assign
  * ids in traversal order, never by VM address. Negative ids mark active ancestors.
  * Array length and holes follow from the same descriptors as named properties.
  */
-export function encodeKey(root: unknown, invalid: (message: string) => never): Array<unknown> {
+export function encodeKey(root: unknown, invalid: (message: string) => never, options?: readonly unknown[]): Array<unknown> | null {
+  let encodingOptions = false
+  const reject = (message: string): never => {
+    if (encodingOptions) throw new Error(message)
+    return invalid(message)
+  }
   const ids = new Map<object, number>()
   const encode = (value: unknown): Array<unknown> => {
     const tag = primitive(value)
     if (tag !== null) return tag
-    if (typeof value !== "object" || value === null) return invalid("State keys must be acyclic data without functions or symbols")
+    if (typeof value !== "object" || value === null) return reject("State keys must be acyclic data without functions or symbols")
     const previous = ids.get(value)
-    if (previous !== undefined) return previous < 0 ? invalid("State keys must be acyclic data") : ["ref", previous]
+    if (previous !== undefined) return previous < 0 ? reject("State keys must be acyclic data") : ["ref", previous]
     const id = ids.size + 1
     ids.set(value, -id)
 
@@ -43,7 +34,7 @@ export function encodeKey(root: unknown, invalid: (message: string) => never): A
     let kind: string
     let contents: unknown = null
     if (Array.isArray(value)) {
-      if (proto !== Array.prototype) return invalid("Use plain arrays for state keys")
+      if (proto !== Array.prototype) return reject("Use plain arrays for state keys")
       kind = "array"
     } else if (proto === null) kind = "dictionary"
     else if (proto === Object.prototype) kind = "object"
@@ -53,19 +44,19 @@ export function encodeKey(root: unknown, invalid: (message: string) => never): A
     } else if (proto === Set.prototype) {
       kind = "set"
       contents = Array.from(Set.prototype.values.call(value), encode)
-    } else return invalid("Use plain data for state keys")
+    } else return reject("Use plain data for state keys")
 
     const fields: Array<unknown> = []
     const field = (key: string | symbol) => {
       const d = Object.getOwnPropertyDescriptor(value, key)
-      if (!d || !Object.hasOwn(d, "value")) return invalid("State keys must be acyclic data without accessors")
+      if (!d || !Object.hasOwn(d, "value")) return reject("State keys must be acyclic data without accessors")
       fields.push([typeof key === "string" ? key : ["symbol", String(key)], d.enumerable, d.writable, d.configurable, encode(d.value)])
     }
     for (const key of Object.getOwnPropertyNames(value)) field(key)
     for (const key of Object.getOwnPropertySymbols(value)) {
       // Only well-known symbols have a stable identity across branches.
       if (key !== Symbol.iterator && key !== Symbol.asyncIterator && key !== Symbol.toStringTag && key !== Symbol.toPrimitive) {
-        return invalid("State keys cannot contain unique symbol properties")
+        return reject("State keys cannot contain unique symbol properties")
       }
       field(key)
     }
@@ -73,8 +64,16 @@ export function encodeKey(root: unknown, invalid: (message: string) => never): A
     return [kind, Object.isExtensible(value), fields, contents]
   }
   try {
-    return encode(root)
+    const state = encode(root)
+    if (!options) return state
+    // Continue the same graph so an option shared with the projection is
+    // distinct from an otherwise identical copy. Option values can be opaque
+    // even when the user's key is valid. In that case just skip this visit.
+    encodingOptions = true
+    for (let i = 0; i < options.length; i++) if (!Object.hasOwn(options, i)) return null
+    return [state, encode(options)]
   } catch {
+    if (encodingOptions) return null
     // For example Object.create(Map.prototype) has no Map entries to read.
     return invalid("Could not encode state key. Use plain acyclic data.")
   }

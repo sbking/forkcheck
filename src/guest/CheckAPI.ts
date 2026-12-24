@@ -123,8 +123,9 @@ export interface CheckAPI {
   /**
    * Memoize a pure state projection at choices, steps, scheduler turns and completion.
    * Include all data affecting future behavior, including hidden locals, live
-   * operands and loop counters. Use acyclic plain data. Keys preserve property
-   * order and shared references within the projection. Register the reader once.
+   * operands, loop counters, helper arguments and caller positions. Register the
+   * reader once. Use acyclic plain data. The projection and choice options
+   * together preserve property order and shared references.
    * Use dedup(key) for explicit checkpoints.
    */
   stateKey(read: () => unknown): void
