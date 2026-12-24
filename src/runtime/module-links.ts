@@ -33,6 +33,11 @@ const importNames = (node: ModuleRequest["node"]): string[] => {
   return node.type === "ExportNamedDeclaration" ? node.specifiers.map(({ local }) => exportedName(local)) : []
 }
 
+const importsNamespace = (node: ModuleRequest["node"]): boolean =>
+  node.type === "ExportAllDeclaration"
+    ? Boolean(node.exported)
+    : node.type === "ImportDeclaration" && node.specifiers.some(({ type }) => type === "ImportNamespaceSpecifier")
+
 const importSources = ({ dependencies }: LinkedModule): Map<string, Source> => {
   const sources = new Map<string, Source>()
 
@@ -123,6 +128,22 @@ export const linkModules = (modules: readonly LinkedModule[]) => {
     return found
   }
 
+  /**
+   * What Node lists in a namespace. It settles each `export *` on its own, so a conflict inside one barrel doesn't reach
+   * the next, where the specification and other engines let it.
+   */
+  const listedByNode = (module: LinkedModule, name: string, seen = new Set<LinkedModule>()): Target | undefined => {
+    const table = tables.get(module)
+    if (seen.has(module) || table?.names.has(name)) {
+      const target = resolve(module, name)
+      return target === "conflict" ? undefined : target
+    }
+
+    const targets = (table?.stars ?? []).flatMap((star) => listedByNode(star, name, new Set([...seen, module])) ?? [])
+    const [first] = targets
+    return first && targets.every((target) => sameTarget(target, first)) ? first : undefined
+  }
+
   const namesOf = (module: LinkedModule, seen = new Set<LinkedModule>()): string[] => {
     if (seen.has(module)) return []
     seen.add(module)
@@ -138,9 +159,25 @@ export const linkModules = (modules: readonly LinkedModule[]) => {
       return target === undefined || target === "conflict" ? [] : [[name, target]]
     })
 
-  const missingImport = (): UnsupportedImportError | undefined => {
+  const invalidImport = (): UnsupportedImportError | undefined => {
     for (const { dependencies } of modules) {
       for (const [{ specifier, location, node }, dependency] of dependencies) {
+        const disputed = importsNamespace(node)
+          ? namesOf(dependency).find(
+              (name) => resolve(dependency, name) === "conflict" && listedByNode(dependency, name) !== undefined
+            )
+          : undefined
+
+        if (disputed !== undefined) {
+          return new UnsupportedImportError({
+            specifier,
+            location,
+            message:
+              `"${specifier}" gets "${disputed}" from more than one \`export *\`, through another file that does too. ` +
+              "JavaScript engines disagree on whether `import * as` includes such a name. Export the one you want by name.",
+          })
+        }
+
         for (const name of importNames(node)) {
           const target = resolve(dependency, name)
           if (target !== undefined && target !== "conflict") continue
@@ -159,5 +196,5 @@ export const linkModules = (modules: readonly LinkedModule[]) => {
     return undefined
   }
 
-  return { resolve, namespace, missingImport }
+  return { resolve, namespace, invalidImport }
 }

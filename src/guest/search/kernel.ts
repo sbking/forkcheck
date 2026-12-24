@@ -121,6 +121,31 @@ interface SiteGuards {
   read(site: number, receiver: unknown, key: string, method: boolean): unknown
 }
 
+// Messages ForkScript has only for its own limits. JavaScript runs all of this code, so the model isn't at fault.
+const vmLimits = [
+  /^(Class static blocks|Private class members \(#name\)|Classes extending null|Resizable ArrayBuffers \(maxByteLength\)|Accessor properties|Object\(\w+\) wrapper objects) are not supported\b/,
+  /^(new\.target|Destructuring into super\.x|super\(\) inside an arrow function|The Function constructor|Making an array's length read-only|Syntax '\w+'|The ".*" encoding|Extending the built-in \w+|new .+\(\.\.\.\)) is not supported[.;]/,
+  /^'super' is only supported in class methods\.$/,
+  / is not a constructor: only classes can be constructed with new\./,
+  /^Symbol is not callable; only /,
+  /^Array elements share their attributes; only /,
+  /^Only data fields may be deleted\.$/,
+  /^\w+ without a comparator needs numbers or strings; pass a comparator /,
+  / cannot use this callable as an? \w+; wrap it in an arrow function, /,
+  /^A built-in cannot call the getter or setter '.*' here; /,
+  /^Too many pending promises \(limit /,
+  / is not supported in the Rust implementation, only /,
+  / result contains a circular value\.$/,
+  // ForkScript refuses to convert functions and Promises, where JavaScript makes a string or NaN of them.
+  /^(String\.\w+ expects argument \d+ to be a data value|(Unary|Binary) operators require data values|'(\+\+|--)' requires a data value|Object\.groupBy callback must return a data value, .*)\.$/,
+  /^(This value is an|[\w.() ]+ received an|Array\.from expects .*, received an) un-awaited Promise\b/,
+  /^(Array\.from expects an iterable or array-like value|Object\.assign expects a data object or array target), received a (number|string|boolean|bigint|symbol)\.$/,
+  /^Invalid value used .*: a symbol cannot be held weakly\.$/,
+  // A static method ForkScript lacks, or a misspelled one. The model's own objects have other names. The period is
+  // missing if the TypeScript VM asked a JavaScript engine that lacks the method too.
+  /^(Array|ArrayBuffer|BigInt|Boolean|DataView|Date|Error|Function|Iterator|JSON|Map|Math|Number|Object|Promise|RegExp|Set|String|Symbol|URL|WeakMap|WeakSet|crypto)(\.prototype)?\.\w+ is not a function\.?$/
+]
+
 // ForkScript materializes unsupported operations as ordinary JS errors inside
 // catch blocks. Re-throw its diagnostics to preserve the VM kind and location.
 function unsupportedOperation(error: unknown): boolean {
@@ -130,28 +155,8 @@ function unsupportedOperation(error: unknown): boolean {
   // This is either a global the VM lacks, such as Proxy, or a misspelled name. Neither is a bug the search found.
   // Reading a variable before its declaration has another message and stays a counterexample.
   if (error instanceof ReferenceError) return text.startsWith("Unknown identifier '")
-  if (error instanceof SyntaxError) {
-    return text === "Class static blocks are not supported. Assign static fields instead." ||
-      text === "Private class members (#name) are not supported. Use a regular property instead." ||
-      text === "new.target is not supported." || text === "'super' is only supported in class methods." ||
-      text === "Destructuring into super.x is not supported." ||
-      text === "super() inside an arrow function is not supported. Call super() directly in the constructor." ||
-      (text.startsWith("Syntax '") && text.includes("' is not supported. This is a restricted JavaScript-like language."))
-  }
-  if (error instanceof RangeError) {
-    return text === "Maximum call stack size exceeded" || (text.startsWith('The "') && text.endsWith('" encoding is not supported; only UTF-8 is.'))
-  }
-  return /^(Array( assignment|\.(push|unshift|fill|splice))|Object( assignment|\.assign)) result contains a circular value\.$/.test(text) ||
-    /^(Object\.setPrototypeOf|Symbol\.(for|keyFor)|Error\.captureStackTrace) is not a function\.$/.test(text) ||
-    text === "The Function constructor is not supported; write the function inline." ||
-    text === "Classes extending null are not supported." ||
-    text === "Resizable ArrayBuffers (maxByteLength) are not supported." ||
-    text === "Accessor properties are not supported on array elements; store the value or use a plain object." ||
-    text === "Making an array's length read-only is not supported; use Object.freeze." ||
-    (text.startsWith("Object(") && text.endsWith(") wrapper objects are not supported; use the primitive value directly.")) ||
-    (text.startsWith("Extending the built-in ") && text.endsWith(" is not supported. Only classes and Error types can be extended.")) ||
-    text.endsWith(" is not a constructor: only classes can be constructed with new. Use a class, or call it as a function that returns an object.") ||
-    (text.startsWith("new ") && text.includes("(...) is not supported; call ") && text.endsWith("(...) without new instead."))
+  if (error instanceof RangeError && text === "Maximum call stack size exceeded") return true
+  return vmLimits.some((limit) => limit.test(text))
 }
 
 // Prototype identity avoids reading Symbol.toStringTag, which may be a getter.

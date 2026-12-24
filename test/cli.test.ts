@@ -30,6 +30,7 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
       ["primitive wrappers", "new Number(42)", "new Number(...) is not supported"],
       ["class static blocks", "class A {static { A.n=1 }}", "Class static blocks are not supported"],
       ["a global the VM lacks", "new Proxy({}, {})", "Unknown identifier 'Proxy'"],
+      ["a new symbol", 'Symbol("lease")', "Symbol is not callable"],
       ["a missing timer", "setTimeout(() => {}, 0)", "Unknown identifier 'setTimeout'"],
       ["a missing namespace", "Reflect.ownKeys({})", "Unknown identifier 'Reflect'"],
       ["a function the VM lacks", "Object.setPrototypeOf({}, null)", "Object.setPrototypeOf is not a function"],

@@ -335,6 +335,48 @@ layer(ForkCheckNodeLayer)("file model modules", (it) => {
       },
     ],
     [
+      "gives string enum members the values TypeScript does",
+      '[["Open","Open"],["Legacy","Open"],["Old","Open"],["x-y","ab"],["T","tab"]] [["A","Open"],["B","k"],["C","k1"]]',
+      {
+        "main.ts":
+          'import { State, Other } from "./a"\nconst got = [State, Other].map((e) => JSON.stringify(Object.entries(e))).join(" ")',
+        "a.ts": [
+          'import { k } from "./b"',
+          'export enum State { Open = "Open", Legacy = Open, Old = State.Legacy, "x-y" = "a" + "b", T = `t${"ab"}` }',
+          'export enum Other { A = State.Open, B = k, C = B + "1" }',
+        ].join("\n"),
+        "b.ts": 'export const k = "k"',
+      },
+    ],
+    [
+      "keeps the reverse names of numeric enums and the members TypeScript can't type",
+      "A,1,B,2,true,x,F",
+      {
+        "main.ts": [
+          'import "./a"',
+          'enum N { A = 1, B, C = A | B, D = "d", E = -1 }',
+          'enum Untyped { F = "x" as any }',
+          "const got = [N[1], N.A, N[2], N.B, N[N.E] === 'E' && !('d' in N), Untyped.F, Untyped['x' as any]]",
+        ].join("\n"),
+        "a.ts": "export {}",
+      },
+    ],
+    [
+      "passes no `this` to an imported function",
+      "false,false,false,false,true",
+      {
+        "main.ts": [
+          'import { bare } from "./a"',
+          "const got: any[] = []",
+          "bare?.()",
+          "got.push(bare(), bare?.(), bare`text`)",
+          "if (got) got.push(bare?.())",
+          "{ const bare = () => true; got.push(bare?.()) }",
+        ].join("\n"),
+        "a.ts": "export function bare(this: any, ..._: any[]) { return this !== undefined }",
+      },
+    ],
+    [
       "keeps the variable of a default generator",
       "2",
       {
@@ -373,7 +415,7 @@ layer(ForkCheckNodeLayer)("file model modules", (it) => {
         for (const [file, source] of Object.entries(files)) yield* write(file, source)
         const file = yield* write(
           "main.ts",
-          `${files["main.ts"]}\nexport default (check: any) => check.assert(String(got) === "${expected}", String(got))`
+          `${files["main.ts"]}\nexport default (check: any) => check.assert(String(got) === ${JSON.stringify(expected)}, String(got))`
         )
         for (const vm of vms) {
           const result = yield* engine.checkFile(file, { vm })
@@ -426,6 +468,88 @@ layer(ForkCheckNodeLayer)("file model modules", (it) => {
       yield* write("b.ts", 'export function model(c: any) { c.assert(false, "bad") }')
       yield* write("main.ts", 'export * from "./b"\nexport * from "./a"\nexport { model } from "./b"')
       assert.strictEqual((yield* engine.checkFile(main)).counterexamples[0]?.message, "bad")
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("refuses a namespace whose names JavaScript engines disagree on", () =>
+    Effect.gen(function* nestedStars() {
+      const { write, engine } = yield* project
+      yield* write("a.ts", 'export function run(c: any) { c.assert(false, "bad") }\nexport const other = 1')
+      yield* write("b.ts", "export function run() {}")
+      yield* write("all.ts", 'export * from "./a"\nexport * from "./b"')
+      yield* write("ops.ts", 'export * from "./all"\nexport * from "./a"')
+      const loop = "export default (c: any) => { for (const run of Object.values(ops) as any[]) run?.(c) }"
+      const file = yield* write("main.ts", `import * as ops from "./ops"\n${loop}`)
+      for (const vm of vms) {
+        const error = yield* Effect.flip(engine.checkFile(file, { vm }))
+        assert.instanceOf(error, UnsupportedImportError)
+        assert.include(error.message, 'gets "run" from more than one `export *`, through another file')
+        assert.deepStrictEqual(error.location, { file, line: 1, column: 0 })
+      }
+
+      yield* write("main.ts", `import { ops } from "./barrel"\n${loop}`)
+      const barrel = yield* write("barrel.ts", 'export * as ops from "./ops"')
+      const passed = yield* Effect.flip(engine.checkFile(file))
+      assert.instanceOf(passed, UnsupportedImportError)
+      assert.strictEqual(passed.location.file, barrel)
+
+      // Importing another name, or a namespace every engine agrees on, still works.
+      yield* write(
+        "main.ts",
+        'import { other } from "./ops"\nexport default (c: any) => c.assert(other === 1, "other")'
+      )
+      assert.strictEqual((yield* engine.checkFile(file)).status, "PASS")
+      yield* write(
+        "main.ts",
+        'import * as all from "./all"\nexport default (c: any) => c.assert(Object.keys(all).join() === "other", "all")'
+      )
+      assert.strictEqual((yield* engine.checkFile(file)).status, "PASS")
+      yield* write("ops.ts", 'export { run } from "./a"\nexport * from "./all"')
+      yield* write(
+        "main.ts",
+        `import * as ops from "./ops"\n${loop.replace("run?.(c)", 'typeof run === "function" && run(c)')}`
+      )
+      assert.strictEqual((yield* engine.checkFile(file)).counterexamples[0]?.message, "bad")
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("runs a re-exported model beside a local function with its name", () =>
+    Effect.gen(function* reexportedEntry() {
+      const { write, engine } = yield* project
+      yield* write(
+        "helper.ts",
+        'export function run(c: any) { c.assert(false, "bad") }\nexport function model(c: any) { run(c) }'
+      )
+      for (const [name, reexport] of [
+        ["run", 'export { run as default } from "./helper"'],
+        ["model", 'export { run as model } from "./helper"'],
+        ["model", 'export * from "./helper"'],
+      ]) {
+        const local = `function ${name}(c: any) { c.assert(true, "ok") }\n${name}({ assert() {} })\n${reexport}`
+        const file = yield* write("main.ts", local)
+        for (const vm of vms) {
+          const result = yield* engine.checkFile(file, { vm })
+          assert.strictEqual(result.counterexamples[0]?.message, "bad", `${vm}: ${reexport}`)
+        }
+      }
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("points at an enum member that can't count on from a string", () =>
+    Effect.gen(function* enumLocation() {
+      const { write, engine } = yield* project
+      const file = yield* write("main.ts", 'enum E {\n  A = "a", B = A,\n  C,\n}\nexport default () => E.C')
+      const error = yield* Effect.flip(engine.checkFile(file))
+      assert.instanceOf(error, ModelSyntaxError)
+      assert.include(error.message, "Give the enum member C a value")
+      assert.deepStrictEqual(error.location, { file, line: 3, column: 2 })
+
+      // An error after an edited enum on the same line keeps its column.
+      const source = 'enum E { A = "q", q = A }; const n: any = null; export default () => n.boom'
+      yield* write("main.ts", source)
+      const located = yield* Effect.flip(engine.checkFile(file))
+      assert.instanceOf(located, GuestExecutionError)
+      assert.deepStrictEqual(located.modelLocation, { file, line: 1, column: source.indexOf("n.boom") })
     }).pipe(Effect.scoped)
   )
 

@@ -401,6 +401,49 @@ for (const vm of vms) {
       })
     }
 
+    for (const [operation, error] of [
+      ['Symbol("lease")', /Symbol is not callable/],
+      ["Symbol.for('a')", /Symbol\.for is not a function/],
+      ["JSON.rawJSON('1')", /JSON\.rawJSON is not a function/],
+      ["JSON.isRawJSON(1)", /JSON\.isRawJSON is not a function/],
+      ["Object.setPrototypeOf({}, null)", /Object\.setPrototypeOf is not a function/],
+      ["URL.revokeObjectURL('a')", /URL\.revokeObjectURL is not a function/],
+      ["'a'.concat(() => 1)", /expects argument 1 to be a data value/],
+      ["-(() => 1)", /require data values/],
+      ["(() => 1) + 1", /require data values/],
+      ["JSON.stringify(Promise.resolve(1))", /un-awaited Promise/],
+      ["({ ...Promise.resolve(1) })", /un-awaited Promise/],
+      ["Array.from(5)", /Array\.from expects/],
+      ["Object.assign(1, {})", /Object\.assign expects/],
+      ["[{ a: 1 }, 2].sort()", /without a comparator/],
+      ["new WeakSet().add(Symbol.iterator)", /held weakly/],
+      ["Object.defineProperty([1], '0', { value: 1, enumerable: false })", /share their attributes/],
+      ["const a = {}; Object.assign(a, { a })", /circular value/],
+    ] as const) {
+      it(`stops at ${operation}, which only the VM refuses`, async () => {
+        await expect(checkSource(model(`c.maybe("x"); ${operation}`), { vm })).rejects.toThrow(error)
+      })
+    }
+
+    for (const mistake of [
+      "const lease = {}; lease.release()",
+      "const lease = { Symbol: {} }; lease.Symbol.for('a')",
+      "class Lease {}; Lease.release()",
+      "Object.assign(null, {})",
+      "Array.from(null)",
+      "new WeakSet().add(1)",
+      "'a'.repeat(-1)",
+      "1n + 1",
+      "JSON.parse('{')",
+      "throw new TypeError('Currency is not supported')",
+      "throw new TypeError('The order contains a circular value')",
+    ]) {
+      it(`reports ${mistake} as a counterexample`, async () => {
+        const result = await checkSource(model(`c.maybe("x"); ${mistake}`), { vm })
+        expect(result.counterexamples).toMatchObject([{ exception: true }])
+      })
+    }
+
     it("reports a variable read before its declaration as a counterexample", async () => {
       const result = await checkSource(model('c.maybe("x"); const read = () => b; read(); const b = 1'), { vm })
       expect(result.counterexamples[0]?.message).toContain("Cannot access 'b' before initialization")

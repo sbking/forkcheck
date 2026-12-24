@@ -26,7 +26,7 @@ export const freshName = (base: string, sources: readonly string[]): string => {
   return name
 }
 
-const insertionAt = (js: string, offset: number, length: number): CallSiteInsertion => {
+export const insertionAt = (js: string, offset: number, length: number): CallSiteInsertion => {
   const before = js.slice(0, offset)
 
   return new CallSiteInsertion({

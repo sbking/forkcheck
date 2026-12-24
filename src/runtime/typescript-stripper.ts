@@ -104,6 +104,21 @@ const entryFunctionOf = (rewrite: ModelRewrite, program: Program, entryName: str
     : functionNamed(program, rewrite.defaultReference)
 }
 
+/** Whether the model is declared here. A re-exported one isn't, even if this file declares something with its name. */
+const exportsOwnModel = ({ exports, program }: ModelModule): boolean => {
+  const name = exports.has("default") ? "default" : "model"
+
+  return (
+    exports.has(name) &&
+    !program.body.some(
+      (node) =>
+        node.type === "ExportNamedDeclaration" &&
+        node.source &&
+        node.specifiers.some(({ exported }) => exportedName(exported) === name)
+    )
+  )
+}
+
 const missingEntry = (module: ModelModule, conflict = false) =>
   new MissingModelExportError({
     message: conflict
@@ -135,7 +150,7 @@ const rewriteModel = Effect.fnUntraced(function* rewriteModel(module: ModelModul
   }
 
   const entryName = rewrite.defaultEntry ?? rewrite.modelEntry ?? "model"
-  const entry = entryFunctionOf(rewrite, program, entryName)
+  const entry = exportsOwnModel(module) ? entryFunctionOf(rewrite, program, entryName) : undefined
   const entryLocation = locationOf(entry ?? program.body[0] ?? program, module)
   const modules = module.requests.length === 0 ? undefined : options.modules
   const guards = options.callSiteHook?.includeSite ? `${rewrite.binding}Sites` : ""

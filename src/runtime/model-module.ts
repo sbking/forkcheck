@@ -12,16 +12,18 @@ import type {
   VariableDeclaration,
 } from "acorn"
 import { Effect, Option, Predicate, Schema } from "effect"
-import { getFormattedTokens, transform } from "sucrase"
-import type { Options } from "sucrase"
+import { transform } from "sucrase"
 
 import { childrenOf, patternNames } from "./call-site-instrumentation.ts"
 import type { Edit } from "./call-site-instrumentation.ts"
+import { enumEdits } from "./enum-members.ts"
 import { ModelSyntaxError } from "./model-syntax-error.ts"
 import { privateFieldEdits } from "./private-fields.ts"
 import { SourceLocation } from "./source-location.ts"
 import { strippedColumnsOf } from "./source-map-columns.ts"
 import { StrippedColumn, strippedToOriginal } from "./stripped-column.ts"
+import { stripOptions, typeScriptTokens } from "./typescript-tokens.ts"
+import type { TypeScriptToken } from "./typescript-tokens.ts"
 import { UnsupportedImportError } from "./unsupported-import-error.ts"
 
 export interface ModuleRequest {
@@ -137,55 +139,9 @@ export const unsupportedImport = (
     ].join("\n"),
   })
 
+const enumKeyword = /\benum\b/u
+
 const nonErasable = /\b(?:namespace|module)\b/u
-
-const stripOptions: Options = {
-  transforms: ["typescript"],
-  keepUnusedImports: true,
-  disableESTransforms: true,
-  filePath: "model.ts",
-}
-
-interface TypeScriptToken {
-  readonly label: string
-  readonly text: string
-  readonly isType: boolean
-  readonly location: SourceLocation
-}
-
-/**
- * Reads Sucrase's token table. Sucrase is also what erases types, so its tokens show exactly what it takes for one.
- * Every cell is padded to the width of its column, so rows have one length even when a token contains a line break.
- */
-const typeScriptTokens = (source: string): TypeScriptToken[] => {
-  const table = getFormattedTokens(source, stripOptions)
-  const header = table.split("\n", 1)[0] ?? ""
-  const width = header.length + 1
-  const columns = ["Location", "Label", "Raw", "contextualKeyword", "isType", "identifierRole"].map((name) =>
-    header.indexOf(name)
-  )
-  const [location = -1, label, raw, keyword, isType, role] = columns
-
-  if (location !== 0 || columns.includes(-1) || (table.length + 1) % width !== 0) {
-    throw new Error("Unexpected token table")
-  }
-
-  return Array.from({ length: (table.length + 1) / width - 1 }, (_, index) => {
-    const row = table.slice((index + 1) * width, (index + 2) * width)
-    const start = /^(?<line>\d+):(?<column>\d+)-/u.exec(row)?.groups
-
-    if (start === undefined) {
-      throw new Error("Unexpected token location")
-    }
-
-    return {
-      label: row.slice(label, raw).trim(),
-      text: row.slice(raw, keyword).trim(),
-      isType: row.slice(isType, role).trim() !== "",
-      location: { line: Number(start.line), column: Number(start.column) - 1 },
-    }
-  })
-}
 
 /** The index of the last token in an ambient namespace or module, whose body holds only types. */
 const ambientEnd = (tokens: readonly TypeScriptToken[], keyword: number): number => {
@@ -430,15 +386,16 @@ export const parseModelModule = Effect.fnUntraced(function* parseModelModule(sou
       catch: (cause) => syntaxError(cause, file, stripped.strippedColumns, false),
     })
   let program = yield* parseJs()
-  if (stripped.js.includes("#")) {
-    const changes = yield* Effect.try({
-      try: () => privateFieldEdits(program, stripped.js, stripped.strippedColumns, file),
-      catch: (cause) => (cause instanceof ModelSyntaxError ? cause : syntaxError(cause, file)),
-    })
-    if (changes.length > 0) {
-      stripped = editModule(stripped, changes)
-      program = yield* parseJs()
-    }
+  const changes = yield* Effect.try({
+    try: () => [
+      ...(enumKeyword.test(source) ? enumEdits(program, stripped.js, typeScriptTokens(source), file) : []),
+      ...(stripped.js.includes("#") ? privateFieldEdits(program, stripped.js, stripped.strippedColumns, file) : []),
+    ],
+    catch: (cause) => (cause instanceof ModelSyntaxError ? cause : syntaxError(cause, file)),
+  })
+  if (changes.length > 0) {
+    stripped = editModule(stripped, changes)
+    program = yield* parseJs()
   }
 
   const requests: ModuleRequest[] = []

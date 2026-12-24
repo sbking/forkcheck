@@ -1,10 +1,11 @@
+import type { AnyNode } from "acorn"
 import { Effect } from "effect"
 import { transform } from "sucrase"
 
 import type { CallSiteInsertion } from "./call-site-insertion.ts"
-import { reassignedNamesIn } from "./call-site-instrumentation.ts"
+import { childrenOf, reassignedNamesIn } from "./call-site-instrumentation.ts"
 import type { Edit } from "./call-site-instrumentation.ts"
-import { bindDefault, freshName } from "./default-binding.ts"
+import { bindDefault, freshName, insertionAt } from "./default-binding.ts"
 import type { ModuleSourceMap } from "./model-factory.ts"
 import { applyEdits, blank, blankStatement, parseModelModule, syntaxError } from "./model-module.ts"
 import type { ModelModule, ModelModules } from "./model-module.ts"
@@ -20,11 +21,51 @@ interface Edits {
   readonly insertions: readonly CallSiteInsertion[]
 }
 
+/**
+ * Keeps `run?.()` and a tagged template from passing the namespace as `this`, which reading `run` from it would do.
+ * Sucrase takes care of ordinary calls.
+ */
+const detachCalls = ({ js, program }: ModelModule): Edits => {
+  const imported = new Set(
+    program.body.flatMap((node) =>
+      node.type === "ImportDeclaration" ? node.specifiers.map(({ local }) => local.name) : []
+    )
+  )
+  const edits: Edit[] = []
+  const insertions: CallSiteInsertion[] = []
+  const insert = (at: number, text: string) => {
+    edits.push({ start: at, end: at, text })
+    insertions.push(insertionAt(js, at, text.length))
+  }
+
+  const visit = (node: AnyNode, statements: ReadonlySet<number>): void => {
+    const callee =
+      node.type === "CallExpression" && node.optional
+        ? node.callee
+        : node.type === "TaggedTemplateExpression"
+          ? node.tag
+          : undefined
+    if (callee?.type === "Identifier" && imported.has(callee.name)) {
+      // Without the semicolon, a line above that has none would call this parenthesis.
+      insert(callee.start, statements.has(callee.start) ? ";(0," : "(0,")
+      insert(callee.end, ")")
+    }
+    const children = childrenOf(node)
+    const list = node.type === "Program" || node.type === "BlockStatement" || node.type === "SwitchCase"
+    const inner = list ? new Set(children.map(({ start }) => start)) : statements
+    for (const child of children) visit(child, inner)
+  }
+  if (imported.size > 0) visit(program, new Set())
+
+  return { edits, insertions }
+}
+
 /** Leaves plain declarations where a module exports them, and removes what the linker has already resolved. */
 const removeModuleSyntax = ({ module, defaultName }: LinkedModule): Edits => {
   const { js, program } = module
-  const edits: Edit[] = []
-  const insertions: CallSiteInsertion[] = []
+  const calls = detachCalls(module)
+  const edits = [...calls.edits]
+  const insertions = [...calls.insertions]
 
   for (const node of program.body) {
     if (node.type === "ExportDefaultDeclaration") {
@@ -137,8 +178,8 @@ export const bundleModules = Effect.fnUntraced(function* bundleModules(
 
   const root = yield* visit(files.entry, entry)
   const links = linkModules(order)
-  const missing = links.missingImport()
-  if (missing !== undefined) return yield* missing
+  const invalid = links.invalidImport()
+  if (invalid !== undefined) return yield* invalid
 
   const prefix = freshName(
     "__forkcheckLink",

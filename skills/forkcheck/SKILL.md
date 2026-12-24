@@ -116,6 +116,9 @@ The VM differs from JavaScript in ways that can change a verdict:
 - `Promise.race([])` rejects, where JavaScript waits forever. Don't race an empty list.
 - Two actors that pause inside `for...of` over one shared built-in iterator, such as `list.values()`, can both get the same item. Share an array and an index, or call `next()`.
 - `{ __proto__: base }` adds an ordinary property, where JavaScript sets the prototype. Use `Object.create(base)`.
+- A standard property the VM lacks, such as `Symbol.hasInstance`, reads as `undefined`.
+
+The VM also lacks some built-ins. A missing global, a direct call such as `Symbol("lease")` and a misspelled name give exit code 3. A missing method on a value, such as `buffer.transfer()`, or a missing function called through another name appears as a counterexample instead. If a counterexample is an exception from a standard function, check that it also happens in JavaScript.
 
 Objects cannot contain circular references, including two objects pointing to each other. Use IDs for back references.
 
