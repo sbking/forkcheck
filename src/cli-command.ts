@@ -2,7 +2,7 @@ import * as NodeRuntime from "@effect/platform-node/NodeRuntime"
 import { Console, Data, Effect, Option, pipe, Predicate, Result, Runtime, Schema } from "effect"
 import { Argument, Command, Flag } from "effect/cli"
 
-import { diagnostic, quoteShellArg } from "./cli-diagnostics.ts"
+import { diagnostic, quoteShellArg, UnexpectedError } from "./cli-diagnostics.ts"
 import type { CliFailure } from "./cli-diagnostics.ts"
 import { initProject } from "./cli-init.ts"
 import { UnknownModelError } from "./domain/errors/unknown-model-error.ts"
@@ -145,7 +145,9 @@ const report = Effect.fnUntraced(function* report(flags: SearchFlags, targets: r
   let reportedFallback = false
 
   const runTarget = Effect.fnUntraced(function* runTarget(target: CheckTarget) {
-    const outcome = yield* Effect.result(target.run)
+    const outcome = yield* Effect.result(
+      target.run.pipe(Effect.catchDefect((cause) => Effect.fail(UnexpectedError.of(cause))))
+    )
     const heading = multiple ? `${target.name}\n` : ""
 
     const effectiveVm = Result.isSuccess(outcome)
@@ -212,6 +214,9 @@ const report = Effect.fnUntraced(function* report(flags: SearchFlags, targets: r
   return yield* exit(status)
 })
 
+// A leading dash would turn the file into a flag in the printed replay command.
+const fileArgument = (file: string) => quoteShellArg(file.startsWith("-") ? `./${file}` : file)
+
 const check = Command.make(
   "check",
   {
@@ -223,7 +228,7 @@ const check = Command.make(
 
     const targets = flags.files.map((file) => ({
       name: file,
-      command: `check ${quoteShellArg(file)}`,
+      command: `check ${fileArgument(file)}`,
       run: Option.match(flags.replay, {
         onNone: () => engine.checkFile(file, checkOptionsOf(flags)),
         onSome: (text) => engine.replayFile(file, replayDecisionsOf(text), replayOptionsOf(flags)),
@@ -339,8 +344,56 @@ const argumentsOf = (argv: readonly string[]): readonly string[] => {
   return first.startsWith("-") || subcommands.has(first) ? argv : ["check", ...argv]
 }
 
+const kebab = (name: string) => name.replaceAll(/[A-Z]/gu, (letter) => `-${letter.toLowerCase()}`)
+
+const longFlags = [
+  ...Object.keys(searchFlags).map(kebab),
+  "variant",
+  "skill",
+  "agents-md",
+  "force",
+  "help",
+  "version",
+  "agent-guide",
+  "completions",
+  "log-level",
+  "wizard",
+]
+
+const lettersOf = (name: string) => name.toLowerCase().replaceAll("-", "")
+
+/**
+ * Explains a long flag written with one dash. The parser would read it as several short flags, so `-vm ts` would print
+ * the version, exit 0 and check nothing.
+ */
+const singleDashProblem = (argv: readonly string[]): string | undefined => {
+  const end = argv.indexOf("--")
+  const flags = end === -1 ? argv : argv.slice(0, end)
+  const typo = flags.find(
+    (arg) => /^-[^-]./su.test(arg) && !/^-(?:[hv]+|help|version)$/u.test(arg) && Number.isNaN(Number(arg))
+  )
+
+  if (typo === undefined) {
+    return undefined
+  }
+
+  const [, name = "", value = ""] = /^-([^=]*)(.*)$/su.exec(typo) ?? []
+  const flag = longFlags.find((known) => lettersOf(known) === lettersOf(name))
+
+  return flag === undefined
+    ? `Unrecognized flag: ${typo}. Flags start with two dashes. Run forkcheck --help to list them, or write ./${typo} for a file.`
+    : `Unrecognized flag: ${typo}. Did you mean --${flag}${value}?`
+}
+
 export const runForkCheck = (argv: readonly string[], version: string): void => {
-  const program = Command.runWith(forkcheck, { version })(argumentsOf(argv)).pipe(
+  const problem = singleDashProblem(argv)
+
+  const command =
+    problem === undefined
+      ? Command.runWith(forkcheck, { version })(argumentsOf(argv))
+      : Console.error(problem).pipe(Effect.andThen(exit("ERROR")))
+
+  const program = command.pipe(
     Effect.catchTags({
       UnknownModelError: (failure) =>
         diagnostic(failure).pipe(Effect.flatMap(Console.error), Effect.andThen(exit("ERROR"))),
@@ -349,8 +402,10 @@ export const runForkCheck = (argv: readonly string[], version: string): void => 
       PlatformError: (failure) =>
         Console.error(`${failure._tag}: ${failure.message}`).pipe(Effect.andThen(exit("ERROR"))),
     }),
-    Effect.mapError((failure) => (Predicate.isTagged(failure, "VerdictExit") ? failure : new VerdictExit({ code: 3 }))),
-    Effect.provide(ForkCheckNodeLayer)
+    Effect.provide(ForkCheckNodeLayer),
+    // The default for a crash is a log on stdout and exit code 1, which means a counterexample.
+    Effect.catchDefect((cause) => Console.error(UnexpectedError.of(cause).message).pipe(Effect.andThen(exit("ERROR")))),
+    Effect.mapError((failure) => (Predicate.isTagged(failure, "VerdictExit") ? failure : new VerdictExit({ code: 3 })))
   )
 
   NodeRuntime.runMain(program, {

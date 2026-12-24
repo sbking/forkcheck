@@ -17,7 +17,7 @@ Use a small executable model to ask which ordering or fault breaks a specific sa
 
 Exit codes are `0` for `PASS`, `1` for a counterexample, `2` for `TRUNCATED` or `VACUOUS`, and `3` for an error. If every branch hits `check.assume(false)` or `check.prune()`, investigate the assumptions. Use `--allow-vacuous` only when zero completions are intentional.
 
-Choose `--strategy hybrid|dfs|bfs`. The default `hybrid` searches shallow layers first, then switches to depth first to bound memory. Use `bfs` for a shortest path or `dfs` for a narrow frontier. `--vm auto` prefers Rust and falls back to TypeScript. `--max-branches` also sets each `exploreAsync` budget unless you pass a per-call override. A truncated search is inconclusive. Read the reported limit before raising it.
+Choose `--strategy hybrid|dfs|bfs`. The default `hybrid` searches shallow layers first, then switches to depth first to bound memory. Use `bfs` for a shortest path or `dfs` for a narrow frontier. `--vm auto` prefers Rust and falls back to TypeScript if the runner is missing or can't start. Write long flags with two dashes. One dash, as in `-vm`, is an error. `--max-branches` also sets each `exploreAsync` budget unless you pass a per-call override. A truncated search is inconclusive. Read the reported limit before raising it.
 
 ## CheckAPI
 
@@ -99,6 +99,16 @@ This graph has three reachable states and no terminal state. A `PASS` with `comp
 
 ## Scope
 
-The deterministic, confined VM runs pure JS and erasable TypeScript. File checks support static relative `.ts` and `.js` imports and directory indexes. Source strings and browser workers have no file resolver. Ordinary enums and simple private instance fields are supported. Use plain objects for namespaces. There is no host I/O or external npm runtime loading. Promise exploration covers the modeled microtasks. Represent timers, network arrivals, and process failures explicitly.
+The deterministic, confined VM runs pure JS and erasable TypeScript. File checks support static relative `.ts` and `.js` imports and directory indexes, including `.` and `..`. Source strings and browser workers have no file resolver. Ordinary enums and simple private instance fields are supported. Use plain objects for namespaces and `finally` blocks instead of `using`, which is refused. There is no host I/O or external npm runtime loading. Promise exploration covers the modeled microtasks. Represent timers, network arrivals, and process failures explicitly.
+
+Call the API through the default export's parameter, its destructured methods, or a local alias. Calls in helpers outside the default export, or through a property such as `ctx.check`, have no line number, and `stateKey` never merges states there.
+
+The VM differs from JavaScript in ways that can change a verdict:
+
+- Sorting numbers without a comparator is numeric, where JavaScript compares text. Always pass a comparator, and check whether the real code has one.
+- A comparator that returns a boolean sorts, where JavaScript usually leaves the order alone. Return a number.
+- A `then` getter is read in a later Promise job, not when the object is handed over. Use an ordinary `then` method.
+- `Promise.race([])` rejects, where JavaScript waits forever. Don't race an empty list.
+- Two actors that pause inside `for...of` over one shared built-in iterator, such as `list.values()`, can both get the same item. Share an array and an index, or call `next()`.
 
 Search is bounded. A pass applies to the modeled actors, choices, scheduling points, and assumptions. It cannot prove unbounded liveness, fairness, or correctness of omitted production behavior.

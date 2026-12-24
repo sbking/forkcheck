@@ -45,6 +45,15 @@ jobs:
         run: node -e "if (process.env.GITHUB_REF_NAME !== 'v' + require('./package.json').version) throw Error('Tag and package version differ')"
       - name: Build and pack on the target platform
         run: node scripts/pack-runner.ts ${{ matrix.target }}
+      - name: Run the Linux runner on glibc 2.28 and on musl
+        if: runner.os == 'Linux'
+        run: |
+          tar xzf forkcheck-runner-${{ matrix.target }}-*.tgz
+          for image in almalinux:8 alpine:3; do
+            echo '{"source":"return 6 * 7","options":{"timeoutMs":1000}}' |
+              docker run --rm -i -v "$PWD/package/bin:/runner:ro" "$image" /runner/forkcheck-rust-runner |
+              grep -F '"value":42'
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: forkcheck-runner-${{ matrix.target }}

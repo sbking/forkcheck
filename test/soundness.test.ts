@@ -348,6 +348,55 @@ for (const vm of vms) {
       })
     }
 
+    for (const [name, open, flip] of [
+      ["a destructured parameter", "export default ({ stateKey, maybe }) => {", "maybe"],
+      ["a renamed parameter", "export default ({ stateKey, maybe: coin }) => {", "coin"],
+      ["a destructured local", "export default c => { const { stateKey, maybe } = c", "maybe"],
+      ["a method alias", "export default c => { const { stateKey } = c, coin = c.maybe", "coin"],
+      ["a let alias", "export default c => { let d = c; const { stateKey } = c", "d.maybe"],
+      ["an optional call", "export default c => { const { stateKey } = c", "c?.maybe"],
+    ] as const) {
+      it(`merges states at calls through ${name}`, async () => {
+        const source = `${open}
+          let phase = 0
+          stateKey(() => phase)
+          while (true) { if (${flip}("advance")) phase = (phase + 1) % 3 }
+        }`
+        const result = await checkSource(source, { vm })
+        assert.equal(result.status, "PASS")
+        assert.equal(result.metrics.statesVisited, 3)
+      })
+    }
+
+    for (const parameter of ["c", "{ step }"]) {
+      it(`never merges two callers of a helper outside the model that takes ${parameter}`, async () => {
+        const source = `const helper = (${parameter}) => ${parameter === "c" ? "c.step" : "step"}("same")
+          export default c => {
+            c.stateKey(() => 0)
+            helper(c)
+            helper(c)
+            c.assert(false, "reached")
+          }`
+        const result = await checkSource(source, { vm })
+        expect(result.counterexamples).toMatchObject([{ message: "reached" }])
+      })
+    }
+
+    it("keeps actors apart when they pause through a destructured yield", async () => {
+      const source = `export default ({ stateKey, spawn, yield: pause, join, assert }) => {
+        let n = 0
+        stateKey(() => n)
+        for (const actor of ["A", "B"]) spawn(actor, () => { const before = n; pause("read", { before }); n = before + 1 })
+        join()
+        assert(n === 2, "lost")
+      }`
+      const result = await checkSource(source, { vm })
+      const [failure] = result.counterexamples
+      assert.equal(failure?.message, "lost")
+      assert.deepEqual((await replay(source, failure?.decisions ?? [], { vm })).counterexamples, result.counterexamples)
+      assert.isTrue(failure?.trace.every((event) => (event.line ?? 0) > 0))
+    })
+
     it("keeps a failure when a terminal watcher tries to re-enter the API", async () => {
       const source = model('c.watch(() => c.maybe("after")); c.assert(false, "bug")')
       const result = await checkSource(source, { vm, findAll: true })

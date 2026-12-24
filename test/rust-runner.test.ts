@@ -162,6 +162,60 @@ layer(NodeServices.layer)("Rust runner process boundary", (it) => {
     }).pipe(Effect.scoped)
   )
 
+  it.effect("reports a file that isn't a program as a failed launch", () =>
+    Effect.gen(function* notAProgram() {
+      const fs = yield* FileSystem.FileSystem
+      const file = yield* executable("exit 0")
+
+      for (const contents of ["", "\u0000\u0001\u0002 not a program"]) {
+        yield* fs.writeFileString(file, contents)
+        const error = yield* failureOf(file)
+        assert.instanceOf(error, RustRunnerError)
+        assert.strictEqual(error.reason, "SpawnFailed")
+        assert.include(error.message, file)
+      }
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("reports a program the system loader refuses as a failed launch", () =>
+    Effect.gen(function* loaderFailures() {
+      for (const [message, code] of [
+        ["runner: /lib/libc.so.6: version `GLIBC_2.35' not found (required by runner)", 1],
+        ["runner: error while loading shared libraries: libgcc_s.so.1: cannot open shared object file", 127],
+        ["Error loading shared library libgcc_s.so.1: No such file or directory (needed by runner)", 127],
+        ["Error relocating runner: __res_init: symbol not found", 127],
+      ] as const) {
+        const file = yield* executable(`/bin/cat >&2 <<'END'\n${message}\nEND\nexit ${code}`)
+        const error = yield* failureOf(file)
+        assert.instanceOf(error, RustRunnerError)
+        assert.strictEqual(error.reason, "SpawnFailed", message)
+        assert.include(error.message, message)
+        const late = yield* failureOf(
+          yield* executable(`printf partial\n/bin/cat >&2 <<'END'\n${message}\nEND\nexit 1`)
+        )
+        assert.instanceOf(late, RustRunnerError)
+        assert.strictEqual(late.reason, "ExitedAbnormally", message)
+      }
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("tells a runner that can't run from one that is killed during a search", () =>
+    Effect.gen(function* killed() {
+      const never = yield* failureOf(yield* executable("kill -KILL $$"))
+      assert.instanceOf(never, RustRunnerError)
+      assert.strictEqual(never.reason, "SpawnFailed")
+      assert.include(never.message, "SIGKILL")
+
+      // The first run of the script is the search. The second is the runner's check that it can run at all.
+      const during = yield* failureOf(
+        yield* executable(`[ -e "$0.ran" ] || { : > "$0.ran"; kill -KILL $$; }\nprintf '{"ok":true,"value":1}'`)
+      )
+      assert.instanceOf(during, RustRunnerError)
+      assert.strictEqual(during.reason, "TransportFailed")
+      assert.include(during.message, "SIGKILL")
+    }).pipe(Effect.scoped)
+  )
+
   it.effect("distinguishes a failed stream after launch from a failed spawn", () =>
     Effect.gen(function* transportFailure() {
       const fs = yield* FileSystem.FileSystem

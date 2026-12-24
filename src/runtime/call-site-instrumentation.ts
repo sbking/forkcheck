@@ -10,10 +10,14 @@ import type {
   ForStatement,
   FunctionDeclaration,
   FunctionExpression,
+  Identifier,
+  ObjectPattern,
   Pattern,
+  Position,
   Program,
   Statement,
   SwitchStatement,
+  VariableDeclaration,
 } from "acorn"
 import { Predicate } from "effect"
 
@@ -140,15 +144,7 @@ const ownNamesOf = (fn: FunctionNode): string[] => {
   return [...ownName, ...fn.params.flatMap((param) => patternNames(param))]
 }
 
-const blockNamesOf = (node: AnyNode): string[] => {
-  if (node.type === "BlockStatement") {
-    return lexicalNamesIn(node.body)
-  }
-
-  if (node.type === "StaticBlock") {
-    return [...lexicalNamesIn(node.body), ...varNamesIn(node)]
-  }
-
+const headNamesOf = (node: AnyNode): string[] => {
   if (node.type === "CatchClause") {
     return patternNames(node.param)
   }
@@ -160,88 +156,208 @@ const blockNamesOf = (node: AnyNode): string[] => {
   return isLoopStatement(node) ? loopHeadNames(node) : []
 }
 
-export const callSiteEdits = (entry: FunctionNode, receiver: string, hook: CallSiteHook): CallSiteEdit[] => {
+const reassignedNamesIn = (node: AnyNode): string[] => {
+  const nested = childrenOf(node).flatMap(reassignedNamesIn)
+
+  if (node.type === "AssignmentExpression") {
+    return [...patternNames(node.left), ...nested]
+  }
+
+  if (node.type === "UpdateExpression") {
+    return node.argument.type === "Identifier" ? [node.argument.name, ...nested] : nested
+  }
+
+  if ((node.type === "ForInStatement" || node.type === "ForOfStatement") && node.left.type !== "VariableDeclaration") {
+    return [...patternNames(node.left), ...nested]
+  }
+
+  // A `var` can share its name with a parameter, so its initializer reassigns that parameter.
+  return node.type === "VariableDeclaration" && node.kind === "var"
+    ? [...node.declarations.flatMap(({ id }) => patternNames(id)), ...nested]
+    : nested
+}
+
+/** What a name in scope stands for: the whole API, or one method with the `hook` function that marks its calls. */
+type Binding = { readonly kind: "api" } | { readonly kind: "method"; readonly method: string; readonly hook: string }
+
+type Bindings = Map<string, Binding>
+
+const apiBinding: Binding = { kind: "api" }
+
+/**
+ * Marks the API calls in the entry function. It follows a name only while it can't stand for anything else: the
+ * parameter, its destructured methods, and local aliases that nothing reassigns. Calls it can't follow stay unmarked.
+ */
+export const callSiteEdits = (entry: FunctionNode, js: string, hook: CallSiteHook): CallSiteEdit[] => {
   const methods = new Set(hook.methods)
   const edits: CallSiteEdit[] = []
+  const followed = new WeakSet<VariableDeclaration>()
+  let reassignedNames: ReadonlySet<string> | undefined
+  const reassigned = (name: string) => (reassignedNames ??= new Set(reassignedNamesIn(entry))).has(name)
 
-  const instrument = (call: CallExpression, receivers: ReadonlySet<string>) => {
-    const { callee } = call
+  let hookPrefix = "__forkcheckAt"
+  while (js.includes(hookPrefix)) hookPrefix += "_"
+  let hookCount = 0
+  const nextHook = () => hookPrefix + hookCount++
 
-    if (callee.type !== "MemberExpression" || callee.computed || callee.optional) {
+  const push = (start: number, end: number, text: string, at: Position | undefined) => {
+    if (at !== undefined) edits.push({ start, end, text, line: at.line, column: at.column })
+  }
+
+  const mark = (site: Identifier) =>
+    `(${site.loc?.start.line ?? 0}${hook.includeSite === true ? `,${site.start}` : ""})`
+
+  const instrument = ({ callee }: CallExpression, bindings: Bindings) => {
+    if (callee.type === "Identifier") {
+      const binding = bindings.get(callee.name)
+
+      if (binding?.kind === "method") {
+        const renamed = callee.name !== binding.method
+        push(
+          callee.start,
+          renamed ? callee.end : callee.start,
+          `${binding.hook}${mark(callee)}.${renamed ? binding.method : ""}`,
+          callee.loc?.start
+        )
+      }
+
       return
     }
 
-    const { object, property } = callee
+    const member = apiMethodOf(callee, bindings)
 
-    if (object.type !== "Identifier" || !receivers.has(object.name)) {
-      return
-    }
-
-    if (property.type !== "Identifier" || !methods.has(property.name)) {
-      return
-    }
-
-    const line = property.loc?.start.line
-    const end = object.loc?.end
-
-    if (line !== undefined && end !== undefined) {
-      edits.push({
-        start: object.end,
-        end: object.end,
-        text: `.${hook.hook}(${line}${hook.includeSite ? `,${property.start}` : ""})`,
-        line: end.line,
-        column: end.column,
-      })
+    if (member !== undefined) {
+      const { object, property, optional } = member
+      push(object.end, object.end, `${optional ? "?" : ""}.${hook.hook}${mark(property)}`, object.loc?.end)
     }
   }
 
-  const scoped = (outer: ReadonlySet<string>, names: readonly string[]) => {
-    const bindings = new Set(outer)
+  const apiMethodOf = (node: AnyNode, bindings: Bindings) => {
+    if (node.type !== "MemberExpression" || node.computed) return undefined
+    const { object, property, optional } = node
+
+    return object.type === "Identifier" &&
+      bindings.get(object.name)?.kind === "api" &&
+      property.type === "Identifier" &&
+      methods.has(property.name)
+      ? { object, property, optional }
+      : undefined
+  }
+
+  /** The local names a pattern gives to API methods. A default or nested pattern could bind something else. */
+  const methodsIn = (pattern: ObjectPattern, fixed: boolean): [string, string][] =>
+    pattern.properties.flatMap((property): [string, string][] => {
+      if (property.type === "RestElement" || property.computed || property.value.type !== "Identifier") return []
+      const { key, value } = property
+      const method = key.type === "Identifier" ? key.name : key.type === "Literal" ? String(key.value) : ""
+
+      return methods.has(method) && (fixed || !reassigned(value.name)) ? [[value.name, method]] : []
+    })
+
+  const bindMethods = (bindings: Bindings, names: readonly [string, string][]) => {
+    const at = nextHook()
+    for (const [name, method] of names) bindings.set(name, { kind: "method", method, hook: at })
+    return at
+  }
+
+  const follow = (declaration: VariableDeclaration, bindings: Bindings) => {
+    if (followed.has(declaration) || (declaration.kind !== "const" && declaration.kind !== "let")) return
+    followed.add(declaration)
+    const fixed = declaration.kind === "const"
+
+    for (const { id, init, end, loc } of declaration.declarations) {
+      if (init === null || init === undefined) continue
+      const source = init.type === "Identifier" ? bindings.get(init.name) : undefined
+      let api = init.type === "Identifier" && source?.kind === "api" ? init.name : undefined
+      let names: [string, string][] = []
+
+      if (id.type === "Identifier") {
+        if (!fixed && reassigned(id.name)) continue
+        const member = apiMethodOf(init, bindings)
+
+        if (source !== undefined) {
+          bindings.set(id.name, source)
+        } else if (member !== undefined && !member.optional) {
+          api = member.object.name
+          names = [[id.name, member.property.name]]
+        }
+      } else if (id.type === "ObjectPattern" && api !== undefined) {
+        names = methodsIn(id, fixed)
+      }
+
+      if (names.length > 0) push(end, end, `,${bindMethods(bindings, names)}=${api}.${hook.hook}`, loc?.end)
+    }
+  }
+
+  const scoped = (outer: Bindings, names: readonly string[]) => {
+    const bindings = new Map(outer)
     for (const name of names) bindings.delete(name)
     return bindings
   }
 
-  const visitSwitch = (node: SwitchStatement, outer: Set<string>) => {
+  // Follow a block's aliases first, so functions declared above them are marked too.
+  const block = (outer: Bindings, statements: readonly Statement[]) => {
+    const bindings = scoped(outer, lexicalNamesIn(statements))
+    for (const statement of statements) {
+      if (statement.type === "VariableDeclaration") follow(statement, bindings)
+    }
+    return bindings
+  }
+
+  const visitSwitch = (node: SwitchStatement, outer: Bindings) => {
     visit(node.discriminant, outer)
-    const bindings = scoped(outer, lexicalNamesIn(node.cases.flatMap((item) => item.consequent)))
+    const bindings = block(
+      outer,
+      node.cases.flatMap((item) => item.consequent)
+    )
     for (const item of node.cases) visit(item, bindings)
   }
 
-  const visitFunction = (fn: FunctionNode, outer: Set<string>, isEntry = false): void => {
+  const visitFunction = (fn: FunctionNode, outer: Bindings, isEntry = false): void => {
     const bindings = isEntry ? outer : scoped(outer, ownNamesOf(fn))
     for (const param of isEntry ? fn.params.slice(1) : fn.params) visit(param, bindings)
     visit(fn.body, isEntry ? bindings : scoped(bindings, varNamesIn(fn.body)))
   }
 
-  const visit = (node: AnyNode, outer: Set<string>): void => {
+  const visit = (node: AnyNode, outer: Bindings): void => {
     if (isFunctionNode(node)) return visitFunction(node, outer)
     if (node.type === "SwitchStatement") return visitSwitch(node, outer)
     if (node.type === "CallExpression") instrument(node, outer)
+    // The head of a `for` loop. Statements were followed with their block.
+    if (node.type === "VariableDeclaration") follow(node, outer)
 
-    // A const alias is stable. Mutable bindings could be reassigned to unrelated objects.
-    if (node.type === "VariableDeclaration" && node.kind === "const") {
-      for (const declaration of node.declarations) {
-        visit(declaration, outer)
-        const { id, init } = declaration
-        if (id.type === "Identifier" && init?.type === "Identifier" && outer.has(init.name)) outer.add(id.name)
-      }
-      return
-    }
-    const names = blockNamesOf(node)
-    const bindings = names.length > 0 ? scoped(outer, names) : outer
+    const bindings =
+      node.type === "BlockStatement"
+        ? block(outer, node.body)
+        : node.type === "StaticBlock"
+          ? block(scoped(outer, varNamesIn(node)), node.body)
+          : scoped(outer, headNamesOf(node))
     for (const child of childrenOf(node)) visit(child, bindings)
   }
 
-  visitFunction(entry, new Set([receiver]), true)
+  const [first] = entry.params
+  const parameter = first?.type === "AssignmentPattern" ? first.left : first
+  const bindings: Bindings = new Map()
 
-  return edits
-}
+  if (parameter?.type === "Identifier") {
+    bindings.set(parameter.name, apiBinding)
+  } else if (parameter?.type === "ObjectPattern") {
+    const names = methodsIn(parameter, false)
 
-export const firstParameterName = (fn: FunctionNode): string | undefined => {
-  const [first] = fn.params
-  const binding = first?.type === "AssignmentPattern" ? first.left : first
+    if (names.length > 0) {
+      const { start, loc } = parameter
+      push(
+        start + 1,
+        start + 1,
+        `${hook.hook}:${bindMethods(bindings, names)},`,
+        loc ? { line: loc.start.line, column: loc.start.column + 1 } : undefined
+      )
+    }
+  }
 
-  return binding?.type === "Identifier" ? binding.name : undefined
+  if (bindings.size > 0) visitFunction(entry, bindings, true)
+
+  return edits.toSorted((left, right) => left.start - right.start || left.end - right.end)
 }
 
 const functionBindingsOf = (node: TopLevelNode | null | undefined): [string, FunctionNode][] => {
@@ -266,11 +382,31 @@ const functionBindingsOf = (node: TopLevelNode | null | undefined): [string, Fun
   })
 }
 
-export const topLevelFunctions = (program: Program): Map<string, FunctionNode> =>
-  new Map(
-    program.body.flatMap((node) =>
-      node.type === "ExportNamedDeclaration" || node.type === "ExportDefaultDeclaration"
-        ? functionBindingsOf(node.declaration)
-        : functionBindingsOf(node)
+const declarationsIn = (program: Program): (TopLevelNode | null | undefined)[] =>
+  program.body.map((node) =>
+    node.type === "ExportNamedDeclaration" || node.type === "ExportDefaultDeclaration" ? node.declaration : node
+  )
+
+/** The top-level function a name stands for, through any `const` aliases. */
+export const functionNamed = (program: Program, name: string): FunctionNode | undefined => {
+  const declarations = declarationsIn(program)
+  const functions = new Map(declarations.flatMap(functionBindingsOf))
+  const aliases = new Map(
+    declarations.flatMap((node): [string, string][] =>
+      node?.type === "VariableDeclaration" && node.kind === "const"
+        ? node.declarations.flatMap(({ id, init }): [string, string][] =>
+            id.type === "Identifier" && init?.type === "Identifier" ? [[id.name, init.name]] : []
+          )
+        : []
     )
   )
+
+  let current: string | undefined = name
+  while (current !== undefined && !functions.has(current)) {
+    const next = aliases.get(current)
+    aliases.delete(current)
+    current = next
+  }
+
+  return current === undefined ? undefined : functions.get(current)
+}

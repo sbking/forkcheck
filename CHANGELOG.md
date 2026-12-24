@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **`using` and `await using` are refused.** They never released anything, so a model could pass when it should fail, or report a deadlock that can't happen. The error points at the declaration. Use `try` and `finally` instead, and re-run any model that used them.
+- **A long flag with one dash is an error.** `forkcheck model.ts -vm ts` used to print the version, exit 0 and check nothing. It now exits 3 and suggests `--vm`. Check your CI commands for this typo.
+- A native runner that can't start, such as an empty or damaged file or one built for another system, no longer exits 1, the code for a counterexample. The default falls back to the TypeScript VM. `--vm rust` exits 3.
+- If ForkCheck itself crashes, it exits 3 and prints the reason on stderr.
+- Default runs work on older Linux systems, where the runner used to stop with "version `GLIBC_2.35' not found".
+- `export const a = 1, b = 2` works in models that use imports. It used to fail with "Unknown identifier 'b'".
+- The words `module` and `namespace` no longer make valid TypeScript fail, for example in a comment above `value! / 2`. A namespace inside `declare namespace` works too.
+- `check.stateKey` merges states, and traces show line numbers, when you destructure `check` or give it or its methods another name.
+- Imports from `.` and `..` work.
+- `--timeout-ms` above 2147483647 no longer times out at once on the TypeScript VM.
+- A timeout message says how to get partial counts.
+- The README lists where ForkScript differs from JavaScript in ways that can change a result, such as sorting numbers without a comparator.
+
 ## 0.2.2 - 2026-12-23
 
 - **A model could pass when it should fail.** After an actor paused, it kept its own copy of the objects it had created, so changes by other actors through a shared reference were missed. The same fault could report a false failure or deadlock, including when an actor waited for a variable its child changes. Both VMs were affected. Re-run models where an actor creates an object or variable, shares it with another actor and then uses it after `yield` or `waitUntil`.

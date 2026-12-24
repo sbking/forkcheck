@@ -100,7 +100,9 @@ npx forkcheck show fencing-lock --variant fixed
 
 Both deposits can read zero, so the second write can erase the first. Use `balance = credit(balance, 10)` at the write to model an atomic update. Verify that the actual storage operation provides that guarantee.
 
-File checks and replays resolve static relative imports such as `./bank`, `./bank.ts`, `../fees`, and directory indexes. The `./bank.js` import above falls back to `bank.ts` when there is no JavaScript file. ForkCheck erases type-only imports.
+File checks and replays resolve static relative imports such as `./bank`, `./bank.ts`, `../fees`, and directory indexes, including `.` and `..`. The `./bank.js` import above falls back to `bank.ts` when there is no JavaScript file. ForkCheck erases type-only imports.
+
+You can destructure the parameter, as in `({ spawn, join }: CheckAPI)`, or give it or one of its methods another name. Traces still show the line of each call, and `stateKey` still merges states there. ForkCheck can't follow the API into a helper outside the default export, a property such as `ctx.check`, a variable you reassign, or a model wrapped in another function. Calls made that way work, but they have no line number and never merge states.
 
 ## CheckAPI at a glance
 
@@ -149,7 +151,7 @@ A failed assertion or prune ends the branch even if a `finally` block returns. I
 | 0 | PASS within the model |
 | 1 | A counterexample was found |
 | 2 | TRUNCATED by a budget or VACUOUS because all paths were discarded by assumptions |
-| 3 | Invalid input, configuration, or execution error |
+| 3 | Invalid input, configuration, or execution error, including a crash or a long flag written with one dash |
 
 Investigate `VACUOUS` before opting in to `--allow-vacuous`. Closing a finite cycle by deduplication alone can legitimately produce `PASS` with zero completions.
 
@@ -172,13 +174,25 @@ if (failure) await replayFile("model.ts", failure.decisions)
 
 ## Scope and limits
 
-ForkCheck runs pure JS and erasable TypeScript in a confined ForkScript VM. Keep the exported function synchronous. Use `exploreAsync` for real Promise scheduling and `spawn` with `yield` for explicit boundaries. Numeric and string enums work. Base class declarations can use private instance fields with literal initializers and direct field access. Use a WeakMap for more complex private state and plain objects for namespaces. There are no host I/O calls, dynamic module loading, or external npm runtime imports. Stub storage, time, and network effects with explicit state and choices. Relative modules may refer to each other through deferred reads, such as mutually recursive functions. Avoid reading cyclic exports during initialization. Source strings and browser checks have no filesystem resolver.
+ForkCheck runs pure JS and erasable TypeScript in a confined ForkScript VM. Keep the exported function synchronous. Use `exploreAsync` for real Promise scheduling and `spawn` with `yield` for explicit boundaries. Numeric and string enums work. Base class declarations can use private instance fields with literal initializers and direct field access. Use a WeakMap for more complex private state and plain objects for namespaces. `using` and `await using` are refused because the VM would never dispose the value. Release it in a `finally` block. There are no host I/O calls, dynamic module loading, or external npm runtime imports. Stub storage, time, and network effects with explicit state and choices. Relative modules may refer to each other through deferred reads, such as mutually recursive functions. Avoid reading cyclic exports during initialization. Source strings and browser checks have no filesystem resolver.
+
+### Where results differ from JavaScript
+
+ForkScript behaves differently from JavaScript in a few places. Each one can turn a failure into a pass, or a pass into a failure.
+
+| In a model | JavaScript | ForkCheck | Do this instead |
+| --- | --- | --- | --- |
+| `[3, 10, 2].sort()` or `toSorted()` on numbers or BigInts | Compares them as text: 10, 2, 3 | Compares them as numbers: 2, 3, 10 | Pass a comparator, such as `(a, b) => a - b`. If your real code has none, use `(a, b) => String(a) < String(b) ? -1 : 1` in the model to see what it does. |
+| A comparator that returns a boolean, such as `(a, b) => a > b` | Usually leaves the order as it was | Sorts | Return a negative number, zero or a positive number. Check your real code for the same mistake. |
+| A Promise given an object whose `then` is a getter | Runs the getter at once | Runs the getter in a later Promise job | Use an ordinary `then` method. To model a value read at a certain moment, copy it into a variable first. |
+| `Promise.race([])` | Stays pending forever | Rejects with a `TypeError` | Don't race an empty list. To model a reply that never comes, leave it out of the race. |
+| Two actors looping with `for...of` over one built-in iterator, such as `jobs.values()`, that pause inside the loop | Each item goes to one actor | Items can be handled twice | Share the array and an index, or call `next()` yourself. |
 
 A pass covers only the actors, faults, and boundaries you modeled. Check that assumptions reflect the real system and that the intended paths were reached. Search is bounded and cannot establish unbounded liveness or fairness. A truncated search is inconclusive.
 
 ## Optional Rust runner
 
-The default `--vm auto` prefers the native runner. It announces a fallback to TypeScript if discovery or launch fails. Errors after launch surface directly. Text and JSON results identify the VM used. Use `--vm ts` to force TypeScript or `--vm rust` to require Rust. To build locally, first check out the sibling repository described under [Development](#development), then run these commands in the repository root.
+The default `--vm auto` prefers the native runner. It announces a fallback to TypeScript if the runner is missing or can't start, for example because it is damaged or built for another system. Errors after that surface directly. With `--vm rust`, a runner that can't start exits with code 3. Text and JSON results identify the VM used. Use `--vm ts` to force TypeScript or `--vm rust` to require Rust. To build locally, first check out the sibling repository described under [Development](#development), then run these commands in the repository root.
 
 ```sh
 pnpm run build:rust
@@ -188,7 +202,7 @@ npx forkcheck scenario fencing-lock --variant fixed --vm rust
 
 The equivalent Cargo command is `cargo build --release --locked --manifest-path rust-runner/Cargo.toml`. ForkCheck checks `FORKCHECK_RUST_RUNNER` first, then the optional `@forkcheck/runner-<platform>-<arch>` package, bundled `bin/`, the repository’s release binary, and `forkcheck-rust-runner` on `PATH`.
 
-Run `pnpm run pack:runner` on each target to build its platform-specific npm tarball. To test both local tarballs, pass the main package and runner archives to `pnpm run test:packed` in that order.
+Run `pnpm run pack:runner` on each target to build its platform-specific npm tarball. On Linux this needs `rustup`, and builds a static program that runs on any distribution. To test both local tarballs, pass the main package and runner archives to `pnpm run test:packed` in that order.
 
 ## Development
 

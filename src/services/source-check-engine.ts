@@ -134,7 +134,10 @@ const toGuestError = (
       new VmBudgetExceededError({
         vm,
         budget,
-        message: budget === "time" ? `timeoutMs=${timeoutMs} (raise with --timeout-ms). ${message}` : message,
+        message:
+          budget === "time"
+            ? `timeoutMs=${timeoutMs} (raise with --timeout-ms). ${message.replace(/\.?$/u, ".")} For partial counts, set a --max-branches that finishes in time.`
+            : message,
       }),
     RustRunnerError: (runnerFailure) => runnerFailure,
     VmExecutionError: ({ kind, location, message }) => {
