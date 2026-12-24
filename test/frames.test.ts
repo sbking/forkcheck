@@ -407,22 +407,26 @@ layer(ForkCheckNodeLayer)("live VM counters", (it) => {
   )
 
   for (const scenario of scenarios) {
-    it.effect(`${scenario.meta.id}: count continuation captures, resumptions, and forked worlds`, () =>
-      Effect.gen(function* countContinuationCapturesResumptionsForked() {
-        const engine = yield* ForkCheckEngine
+    it.effect(
+      `${scenario.meta.id}: count continuation captures, resumptions, and forked worlds`,
+      () =>
+        Effect.gen(function* countContinuationCapturesResumptionsForked() {
+          const engine = yield* ForkCheckEngine
 
-        for (const variant of ["buggy", "fixed"] as const) {
-          const result = yield* engine.checkSource(scenario[variant].source)
-          const { continuationsCaptured, continuationsResumed, worldsForked } = result.metrics
-          const name = `${scenario.meta.id}:${variant}`
-          assert.isAbove(continuationsCaptured, 0, name)
-          assert.isAbove(continuationsResumed, 0, name)
-          assert.isAbove(worldsForked, 0, name)
-          assert.isAtMost(worldsForked, continuationsResumed, name)
-          const again = yield* engine.checkSource(scenario[variant].source)
-          assert.deepStrictEqual(again.metrics, result.metrics, name)
-        }
-      })
+          for (const variant of ["buggy", "fixed"] as const) {
+            const result = yield* engine.checkSource(scenario[variant].source)
+            const { continuationsCaptured, continuationsResumed, worldsForked } = result.metrics
+            const name = `${scenario.meta.id}:${variant}`
+            assert.isAbove(continuationsCaptured, 0, name)
+            assert.isAbove(continuationsResumed, 0, name)
+            assert.isAbove(worldsForked, 0, name)
+            assert.isAtMost(worldsForked, continuationsResumed, name)
+            const again = yield* engine.checkSource(scenario[variant].source)
+            assert.deepStrictEqual(again.metrics, result.metrics, name)
+          }
+        }),
+      // Four full searches. The TypeScript engine takes about five seconds for the largest on a shared CI machine.
+      { timeout: 30_000 }
     )
   }
 })
