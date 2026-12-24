@@ -1,7 +1,8 @@
 import { parse, tokenizer } from "acorn"
-import type { AnyNode, Identifier, Literal, Node, Program, Token, VariableDeclaration } from "acorn"
+import type { AnyNode, Identifier, Literal, Node, Program, VariableDeclaration } from "acorn"
 import { Effect, Option, Predicate, Schema } from "effect"
-import { transform } from "sucrase"
+import { getFormattedTokens, transform } from "sucrase"
+import type { Options } from "sucrase"
 
 import { childrenOf, patternNames } from "./call-site-instrumentation.ts"
 import type { Edit } from "./call-site-instrumentation.ts"
@@ -101,6 +102,12 @@ export const blank = (js: string, start: number, end: number): Edit => ({
   text: js.slice(start, end).replaceAll(lineContent, " "),
 })
 
+/** Blanks a whole statement. The semicolon keeps the lines around it apart, as the statement did. */
+export const blankStatement = (js: string, start: number, end: number): Edit => {
+  const edit = blank(js, start, end)
+  return { ...edit, text: `;${edit.text.slice(1)}` }
+}
+
 export const exportedName = (node: Identifier | Literal): string =>
   node.type === "Identifier" ? node.name : String(node.value)
 
@@ -122,64 +129,70 @@ export const unsupportedImport = (
 
 const nonErasable = /\b(?:namespace|module)\b/u
 
-const expressionEnd = new Set([
-  "name",
-  "privateId",
-  "num",
-  "string",
-  "regexp",
-  ")",
-  "]",
-  "`",
-  "this",
-  "super",
-  "null",
-  "true",
-  "false",
-])
-
-/**
- * TypeScript's tokens, as far as a JavaScript tokenizer can read them. The real parse reports a file it can't finish.
- */
-const typeScriptTokens = (source: string): Token[] => {
-  const tokens: Token[] = []
-  // acorn's tokenizer is its parser, whose `exprAllowed` decides whether a slash divides or starts a regular expression.
-  const reader = tokenizer(source, { ecmaVersion: "latest", locations: true, allowHashBang: true }) as ReturnType<
-    typeof tokenizer
-  > & { exprAllowed: boolean }
-
-  try {
-    for (let token = reader.getToken(); token.type.label !== "eof"; token = reader.getToken()) {
-      const previous = tokens.at(-1)
-
-      // `value! / 2` asserts that a value isn't null, then divides it.
-      if (
-        source.slice(token.start, token.end) === "!" &&
-        previous !== undefined &&
-        expressionEnd.has(previous.type.label) &&
-        previous.loc?.end.line === token.loc?.start.line
-      ) {
-        reader.exprAllowed = false
-      }
-
-      tokens.push(token)
-    }
-  } catch {
-    return tokens
-  }
-
-  return tokens
+const stripOptions: Options = {
+  transforms: ["typescript"],
+  keepUnusedImports: true,
+  disableESTransforms: true,
+  filePath: "model.ts",
 }
 
-/** The index of the last token in an ambient declaration, whose body holds only types. */
-const ambientEnd = (tokens: readonly Token[], keyword: number): number => {
-  let index = keyword + 1
-  while (["name", "string", "."].includes(tokens[index]?.type.label ?? "")) index += 1
+interface TypeScriptToken {
+  readonly label: string
+  readonly text: string
+  readonly isType: boolean
+  readonly location: SourceLocation
+}
 
-  if (tokens[index]?.type.label !== "{") return keyword
+/**
+ * Reads Sucrase's token table. Sucrase is also what erases types, so its tokens show exactly what it takes for one.
+ * Every cell is padded to the width of its column, so rows have one length even when a token contains a line break.
+ */
+const typeScriptTokens = (source: string): TypeScriptToken[] => {
+  const table = getFormattedTokens(source, stripOptions)
+  const header = table.split("\n", 1)[0] ?? ""
+  const width = header.length + 1
+  const columns = ["Location", "Label", "Raw", "contextualKeyword", "isType", "identifierRole"].map((name) =>
+    header.indexOf(name)
+  )
+  const [location = -1, label, raw, keyword, isType, role] = columns
+
+  if (location !== 0 || columns.includes(-1) || (table.length + 1) % width !== 0) {
+    throw new Error("Unexpected token table")
+  }
+
+  return Array.from({ length: (table.length + 1) / width - 1 }, (_, index) => {
+    const row = table.slice((index + 1) * width, (index + 2) * width)
+    const start = /^(?<line>\d+):(?<column>\d+)-/u.exec(row)?.groups
+
+    if (start === undefined) {
+      throw new Error("Unexpected token location")
+    }
+
+    return {
+      label: row.slice(label, raw).trim(),
+      text: row.slice(raw, keyword).trim(),
+      isType: row.slice(isType, role).trim() !== "",
+      location: { line: Number(start.line), column: Number(start.column) - 1 },
+    }
+  })
+}
+
+/** The index of the last token in an ambient namespace or module, whose body holds only types. */
+const ambientEnd = (tokens: readonly TypeScriptToken[], keyword: number): number => {
+  let index = keyword + 1
+  if (tokens[index]?.label === "string") index += 1
+  else {
+    while (tokens[index]?.label === "name") {
+      index += 1
+      if (tokens[index]?.label !== ".") break
+      index += 1
+    }
+  }
+
+  if (tokens[index]?.label !== "{") return keyword
 
   for (let depth = 0; index < tokens.length; index += 1) {
-    const label = tokens[index]?.type.label
+    const label = tokens[index]?.label
     if (label === "{" || label === "${") depth += 1
     else if (label === "}") depth -= 1
     if (depth === 0) return index
@@ -188,42 +201,44 @@ const ambientEnd = (tokens: readonly Token[], keyword: number): number => {
   return tokens.length
 }
 
+/** Finds a namespace that would run code. Sucrase erases it without a word, so the model would run without it. */
 const checkErasable = (source: string, file?: string): ModelSyntaxError | undefined => {
   if (!nonErasable.test(source)) {
     return undefined
   }
 
-  const tokens = typeScriptTokens(source)
-  const nameAt = (index: number) => {
-    const token = tokens[index]
-    return token?.type.label === "name" ? source.slice(token.start, token.end) : undefined
+  let tokens: readonly TypeScriptToken[]
+  try {
+    tokens = typeScriptTokens(source)
+  } catch (cause) {
+    return new ModelSyntaxError({
+      location: atFile({ line: 1, column: 0 }, file),
+      message: `ForkCheck couldn't check this file for runtime namespaces: ${String(cause)}`,
+    })
   }
-  // A line break can end a statement whose last identifier happens to be `declare`, `module` or `namespace`.
-  const sameLine = (index: number) => tokens[index]?.loc?.end.line === tokens[index + 1]?.loc?.start.line
 
   for (let index = 0; index < tokens.length; index += 1) {
-    const keyword = nameAt(index)
+    const token = tokens[index]
+    const next = tokens[index + 1]
+    if (token === undefined || next === undefined) break
 
-    if (keyword === "declare" && sameLine(index)) {
-      const declared = nameAt(index + 1)
-      if (declared === "namespace" || declared === "module" || declared === "global") {
-        index = ambientEnd(tokens, index + 1)
-      }
+    if (token.label === "declare") {
+      if (["namespace", "module", "global"].includes(next.text)) index = ambientEnd(tokens, index + 1)
       continue
     }
 
-    if ((keyword !== "namespace" && keyword !== "module") || !sameLine(index)) {
-      continue
-    }
+    const { text: keyword, location } = token
+    if (token.label !== "name" || !token.isType || !next.isType) continue
+    if (keyword !== "namespace" && keyword !== "module") continue
 
-    const name = nameAt(index + 1)
-    const next = tokens[index + 2]?.type.label
-    const start = tokens[index]?.loc?.start
+    const before = tokens[index - 1]
+    const after = tokens[index + 2]?.label
+    // `(module): module is { ... }` tests the type of a parameter.
+    const predicate = next.text === "is" && before?.isType === true && [":", "=>", "asserts"].includes(before.text)
 
-    // `module as { ... }` reads a variable.
-    if (name !== undefined && name !== "as" && name !== "satisfies" && (next === "{" || next === ".") && start) {
+    if (next.label === "string" || (next.label === "name" && (after === "{" || after === ".") && !predicate)) {
       return new ModelSyntaxError({
-        location: atFile(start, file),
+        location: atFile(location, file),
         message:
           `TypeScript ${keyword} declarations generate runtime code. ForkCheck accepts erasable TypeScript. Use a plain object with ` +
           "`as const` or pure functions in a relative module.",
@@ -235,13 +250,7 @@ const checkErasable = (source: string, file?: string): ModelSyntaxError | undefi
 }
 
 const stripModel = (source: string, file?: string) => {
-  const result = transform(source, {
-    transforms: ["typescript"],
-    keepUnusedImports: true,
-    disableESTransforms: true,
-    filePath: "model.ts",
-    sourceMapOptions: { compiledFilename: "model.js" },
-  })
+  const result = transform(source, { ...stripOptions, sourceMapOptions: { compiledFilename: "model.js" } })
 
   return {
     js: result.code,
@@ -330,20 +339,6 @@ const usingDeclaration = (node: AnyNode): VariableDeclaration | undefined => {
 
 type ModuleStatement = Program["body"][number]
 
-const declaratorComma = /^(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n\r\u2028\u2029]*)*,/u
-
-/** Gives each exported variable its own declaration. Sucrase exports only the first one in a list. */
-const splitExports = (program: Program, js: string): Edit[] =>
-  program.body.flatMap((node) => {
-    if (node.type !== "ExportNamedDeclaration" || node.declaration?.type !== "VariableDeclaration") return []
-    const { declarations, kind } = node.declaration
-
-    return declarations.slice(0, -1).map(({ end }) => {
-      const comma = end + (declaratorComma.exec(js.slice(end))?.[0].length ?? 1) - 1
-      return { start: comma, end: comma + 1, text: `;export ${kind} ` }
-    })
-  })
-
 const declaredExports = (node: ModuleStatement): string[] => {
   if (node.type === "ExportDefaultDeclaration") {
     return ["default"]
@@ -426,16 +421,16 @@ const isInlineTypeOnly = (node: ModuleStatement, module: ModelModule, source: st
 }
 
 export const parseModelModule = Effect.fnUntraced(function* parseModelModule(source: string, file?: string) {
+  let stripped = yield* Effect.try({
+    try: () => stripModel(source, file),
+    catch: (cause) => syntaxError(cause, file),
+  })
+
   const invalid = checkErasable(source, file)
 
   if (invalid !== undefined) {
     return yield* invalid
   }
-
-  let stripped = yield* Effect.try({
-    try: () => stripModel(source, file),
-    catch: (cause) => syntaxError(cause, file),
-  })
 
   const parseJs = () =>
     Effect.try({
@@ -453,12 +448,6 @@ export const parseModelModule = Effect.fnUntraced(function* parseModelModule(sou
       stripped = editModule(stripped, changes)
       program = yield* parseJs()
     }
-  }
-
-  const split = splitExports(program, stripped.js)
-  if (split.length > 0) {
-    stripped = editModule(stripped, split)
-    program = yield* parseJs()
   }
 
   const requests: ModuleRequest[] = []

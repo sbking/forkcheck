@@ -375,6 +375,46 @@ for (const vm of vms) {
       })
     }
 
+    for (const [name, body] of [
+      ["a direct call", "c.assert = mine; c.assert(true)"],
+      ["an alias", "c.assert = mine; const verify = c.assert; verify(true)"],
+      ["a destructured name", "c.assert = mine; const { assert } = c; assert(true)"],
+      ["a renamed name", "c.assert = mine; const { assert: verify } = c; verify(true)"],
+      ["an alias of the object", "const d = c; d.assert = mine; c.assert(true)"],
+      ["a helper that replaces it", "replace(c, mine); const { assert } = c; assert(true)"],
+      ["a changed copy", "c = { ...c, assert: mine }; c.assert(true)"],
+      ["an alias from a changed copy", "c = { ...c, assert: mine }; const verify = c.assert; verify(true)"],
+      ["a name from a changed copy", "c = { ...c, assert: mine }; const { assert } = c; assert(true)"],
+      ["an object with nothing else", "c = { assert: mine }; const { assert } = c; assert(true); c.assert(true)"],
+    ] as const) {
+      it(`calls the model's own method through ${name}`, async () => {
+        const source = `const replace = (api, assert) => Object.assign(api, { assert })
+          export default c => {
+            const original = { ...c }
+            let called = false
+            const mine = () => { called = true }
+            ${body}
+            original.assert(!called, "called")
+          }`
+        const result = await checkSource(source, { vm })
+        expect(result.counterexamples).toMatchObject([{ message: "called" }])
+      })
+    }
+
+    it("keeps states apart when the model's own spawn runs a body twice", async () => {
+      const source = model(`
+        let n = 0
+        c.stateKey(() => n)
+        const original = { ...c }
+        c.spawn = (name, body) => { original.spawn(name + 1, body); original.spawn(name + 2, body) }
+        c.spawn("a", () => { const before = n; c.yield("read"); n = before + 1 })
+        c.join()
+        c.assert(false, "n=" + n)
+      `)
+      const result = await checkSource(source, { vm, findAll: true })
+      assert.sameMembers([...new Set(result.counterexamples.map(({ message }) => message))], ["n=1", "n=2"])
+    })
+
     for (const parameter of ["c", "{ step }"]) {
       it(`never merges two callers of a helper outside the model that takes ${parameter}`, async () => {
         const source = `const helper = (${parameter}) => ${parameter === "c" ? "c.step" : "step"}("same")

@@ -210,6 +210,15 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
       const broken = yield* runCli(args, env)
       assert.strictEqual(broken.exitCode, 3)
       assert.include(broken.stderr, "exited 17")
+      yield* fs.writeFileString(
+        env.FORKCHECK_RUST_RUNNER,
+        "#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":true,'\nkill -KILL $$\n"
+      )
+      const killed = yield* runCli(args, env)
+      assert.strictEqual(killed.exitCode, 3)
+      assert.strictEqual(killed.stdout, "")
+      assert.include(killed.stderr, "SIGKILL")
+      assert.notInclude(killed.stderr, "Using the TypeScript VM")
       assert.strictEqual((yield* runCli([...args, "--vm", "ts"], env)).exitCode, 0)
     }).pipe(Effect.scoped)
   )
@@ -241,7 +250,7 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
         )
       }
 
-      const valid = [["-h"], ["-v"], ["-help"], [file, "--vm", "ts", "--now-ms", "-5"]].map((args) =>
+      const valid = [["-h"], ["-v"], ["-help"], ["-version"], [file, "--vm", "ts", "--now-ms", "-5"]].map((args) =>
         Effect.map(runCli(args), ({ exitCode }) => assert.strictEqual(exitCode, 0, args.join(" ")))
       )
 
