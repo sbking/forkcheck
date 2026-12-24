@@ -159,10 +159,10 @@ const toGuestError = (
 const diagnostics = (warnings: GuestExploreReport["warnings"], factory: ModelFactory) =>
   warnings?.length
     ? {
-        warnings: warnings.map(({ kind, message, location }) => {
+        warnings: warnings.map(({ kind, message, location, count }) => {
           const original =
             location && factory.originalLocation(location.line - guestLineCount, Math.max(0, location.column - 1))
-          return { kind, message, ...(original ? { location: original } : {}) }
+          return { kind, message, ...(count ? { count } : {}), ...(original ? { location: original } : {}) }
         }),
       }
     : {}

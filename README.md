@@ -59,7 +59,7 @@ An agent without web access can run `npx forkcheck guide` to read the full skill
 
 ## Model a local helper
 
-Use `npm install --save-dev forkcheck` for editor types and a local CLI. Keep the model’s default export synchronous. It can import pure helpers from your application.
+Run `npm install --save-dev forkcheck` for editor types and a local CLI. Your model can import pure helpers from your application. Use ordinary synchronous functions for the model and its actors. ForkCheck rejects generator functions as entry points because calling one creates an iterator without running the body.
 
 **bank.ts**
 
@@ -128,7 +128,7 @@ When the queue empties, ForkCheck tries each pending `check.io` as the next arri
 
 Allocate mutable state inside `work`. Only `check.io` is available there. Make fault choices before entering the region. Return the observed state to `verdict(value, schedule)`, which must return `null` or a failure string. The schedule records choices between arrivals and, in adversarial mode, ready jobs. Look for `taskLabels` and `jobLocations` in the async trace. Getters appear as `<accessor>` so recording a result leaves the first read to the verdict.
 
-Review `warnings` even on a pass. A background Promise can reject after the work has returned successfully. ForkScript reports unhandled rejections for the run as a whole. Await the operation if its result should affect the verdict.
+Review `warnings` even on a pass. A background Promise can reject after the work has returned successfully. ForkScript reports unhandled rejections for the run as a whole. Identical warnings at the same location appear once with a `count` when repeated. Await the operation if its result should affect the verdict.
 
 Use `--microtask-order adversarial` to stress arbitrary ready-job permutations. These can be impossible in JavaScript. Confirm a finding under FIFO with realistic arrivals. A per-call `{ microtaskOrder: "fifo" | "adversarial" }` takes precedence over the CLI or API default.
 
@@ -146,11 +146,22 @@ The two VMs count live objects differently. Large runs can hit a VM resource lim
 
 For a finite graph, register one pure reader such as `check.stateKey(() => [step, ones])`. **Equal keys must imply identical future behavior.** Include all relevant locals, inputs, loop positions and caller state. Save a consumed value like `queue.pop()` in a variable and include it until the calculation finishes. Test a known bug before trusting a reduction.
 
-ForkCheck adds the call site, actor suspension sites, statuses, daemon flags, captured locals, random cursor and the order in which waiting predicates run. At a choice, ForkCheck encodes the ordered options and your projection together. If an option is the same object as a value in the key, replacing it with an equal copy changes the key. An option that can't be encoded, such as a function, causes ForkCheck to skip that visit.
+ForkCheck adds the call site, actor suspension sites, statuses, daemon flags, captured locals, random cursor and the order in which waiting predicates run. Captured locals are snapshots taken at `locals()` or the pause. If another actor can change a captured object later, include the live object in your key. If a local can refer to an object in the key, include both references in that same key so ForkCheck can tell a shared object from a copy.
 
-A local function declaration or a function assigned to a `const` inside the default export can use automatic reduction when every reference is a direct call or an actor body and every caller is safe to reduce. **Include the helper's arguments and the caller's position in your key whenever they affect what happens next.** Two calls to `worker(id)` can reach the same line inside the helper with different work left to do.
+At a choice, ForkCheck encodes the ordered options and your projection together. If an option is the same object as a value in the key, replacing it with an equal copy changes the key. An option that can't be encoded, such as a function, causes ForkCheck to skip that visit.
 
-ForkCheck skips automatic visits during `finally`, in expressions with pending operands it can't account for, and in helpers with uncertain callers, including helpers passed around as values. It also skips sites in a model that can call itself again. This protection applies while an actor or join is suspended there. It waits for predicates, projections, watchers and verdicts to finish. `metrics.unknownSiteSkips` counts visits skipped for missing source positions. `metrics.unsafeStateSkips` counts other visits skipped for incomplete control state or opaque data.
+A local synchronous function declared inside the default export or assigned to a `const` there can use automatic reduction when every reference is a direct call or an actor body and every caller is safe to reduce. **Include the helper's arguments and the caller's position in your key whenever they affect what happens next.** Two calls to `worker(id)` can reach the same line inside the helper with different work left to do.
+
+For example, `s.ok = check.maybe("ok")` and `slots[0] = check.choose("n", [0, 1])` can reduce with a `const` receiver. ForkCheck can also reduce a choice in the first property of an object, after a literal operand or as the first argument to a fixed local helper, array `push` or Set `add`. An update such as `s.n += check.maybe("bit") ? 1 : 0` needs an own data property and a literal label.
+
+ForkCheck skips automatic visits when it can't account for an operation still in progress.
+
+- A `finally` block may have a pending return, throw, break or continue. This protection also applies while an actor or join is suspended there.
+- An expression may hold an earlier argument, object property, array element or template substitution. Mutable receivers, dynamic assignment targets and calls through getters can also prevent reduction. Save intermediate results in the key and put the choice in its own statement.
+- A helper has an uncertain caller, runs as a generator or async function, or escapes as a value. Examples include spawning actors in a `forEach` callback and returning actor functions from a factory.
+- The model can call itself again, including through a circular import back to the entry module. This can disable automatic reduction throughout the model.
+
+These restrictions also cover helpers called from skipped positions. ForkCheck waits for predicates, projections, watchers and verdicts to finish. `metrics.unknownSiteSkips` counts visits skipped for missing source positions. `metrics.unsafeStateSkips` counts other visits skipped for incomplete control state or opaque data.
 
 For `check.dedup(key)`, supply the **whole** key. Distinguish the actor, the position in its work and all other state that affects the future. For example, a publisher about to yield and a reader about to consume can see the same queue. Give those checkpoints distinct tags even if both include every queue field.
 
@@ -158,7 +169,9 @@ Use acyclic plain objects, arrays, Maps, Sets and primitive data. Keys preserve 
 
 `metrics.statesVisited` counts distinct keys and `metrics.dedupPruned` counts duplicate visits. A shorter path may reopen a state with more depth left. Replay bypasses deduplication. `treeOverflow: true` means the recording hit `maxTreeNodes` even if the search finished. In `expandPrefix` and `inspectPath`, a fork with `maxAsyncBranches` lists only part of its schedules. Check `bounds` for cutoffs even before the requested prefix.
 
-A failed assertion or prune ends the branch even if a `finally` block returns. Invalid API calls and unsupported continuation captures stop the search with exit code 3 even if the model catches the error. You can still catch ordinary JavaScript exceptions and rejected I/O. After a branch decision, an uncaught exception becomes a replayable counterexample marked `exception: true`. With `--all`, other failures remain in the report. An exception before any decision remains an execution error.
+A failed assertion or prune ends the branch even if a `finally` block returns. Invalid API calls and unsupported continuation captures stop the search with exit code 3 even if the model catches the error. An unsupported VM operation such as making a circular object or running a class static block remains an execution error after a decision.
+
+You can catch ordinary JavaScript exceptions and rejected I/O. After a branch decision, an uncaught JavaScript exception becomes a replayable counterexample marked `exception: true`. With `--all`, other failures remain in the report. An exception before any decision remains an execution error.
 
 | Exit | Meaning |
 | --- | --- |

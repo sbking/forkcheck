@@ -60,7 +60,8 @@ export interface CheckAPI {
    * `check.locals({ token, attempt })`. Every later trace event shows them on
    * this actor's frame until the next snapshot or the actor finishes. A
    * plain-object `detail` passed to `check.yield(event, detail)` is snapshotted
-   * the same way.
+   * the same way. Project live objects in stateKey if another actor can
+   * change them or if their identity relative to other projected data matters.
    */
   locals(vars: Record<string, unknown>): void
 

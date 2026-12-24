@@ -66,7 +66,11 @@ const lowerImports = (module: ModelModule) => {
   return { code: result.code, columns: strippedColumnsOf(result.sourceMap?.mappings ?? "", result.code, module.js) }
 }
 
-export const bundleModules = Effect.fnUntraced(function* bundleModules(entry: ModelModule, files: ModelModules) {
+export const bundleModules = Effect.fnUntraced(function* bundleModules(
+  entry: ModelModule,
+  files: ModelModules,
+  guards: string
+) {
   const linked = new Map<string, LinkedModule>()
   const order: LinkedModule[] = []
   const backEdges = new Set<LinkedModule>()
@@ -98,7 +102,10 @@ export const bundleModules = Effect.fnUntraced(function* bundleModules(entry: Mo
   yield* linkExports(order)
   // Every import captures the same namespace object, even across a back edge.
   // Sucrase writes exported values into it and reads imported bindings on demand.
-  const parts = ["function() {", `const modules = [${order.map(() => "{}").join(",")}];`]
+  const parts = [`function(${guards}) {`, `const modules = [${order.map(() => "{}").join(",")}];`]
+  // A back edge to the entry can invoke the model during cleanup or with
+  // pending operands. This also covers self-imports and re-export chains.
+  if (guards && backEdges.has(root)) parts.push(`${guards}.reentrant();`)
   for (const target of backEdges) {
     parts.push(
       `Object.defineProperty(modules[${target.id}], "__esModule", { value: true });`,

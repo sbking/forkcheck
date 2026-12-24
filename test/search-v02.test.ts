@@ -7,6 +7,7 @@ import { searchGuestSource } from "../src/guest/search.guest.bundle.ts"
 import { checkSource, replay } from "../src/index.ts"
 import { ModelFactory } from "../src/runtime/model-factory.ts"
 import { mapJobLocations } from "../src/services/source-check-engine.ts"
+import { finiteGraphs, pendingValues } from "./reduction-cases.ts"
 
 const model = (body: string) => `export default function model(c) {\n${body}\n}`
 const vms = process.env.FORKCHECK_REQUIRE_RUST === "1" ? (["ts", "rust"] as const) : (["ts"] as const)
@@ -103,6 +104,187 @@ for (const vm of vms) {
       assert.equal(failure.message, "lost update")
       assert.deepEqual((await replay(broken, failure.decisions, { vm })).counterexamples, [failure])
     }, 15000)
+
+    for (const [name, init, key, body, count] of finiteGraphs) {
+      it(`closes a finite graph at ${name}`, async () => {
+        const source = model(`${init}; c.stateKey(()=>${key}); while(true){${body}}`)
+        const run = await checkSource(source, { vm, maxBranches: 48 })
+        assert.equal(run.status, "PASS")
+        assert.equal(run.metrics.statesVisited, count)
+      })
+    }
+
+    for (const [name, body] of pendingValues) {
+      it(`keeps the pending value of ${name}`, async () => {
+        const run = await checkSource(model(body), { vm })
+        expect(run.counterexamples).toMatchObject([{ message: "lost" }])
+        assert.isAbove(run.metrics.unsafeStateSkips ?? 0, 0)
+      })
+    }
+
+    it("leaves a reassigned let alias alone", async () => {
+      const run = await checkSource(
+        model(`
+        let api=c, n=0
+        api={step(){n++}}
+        api.step("wrapper")
+        c.assert(n===1,"skipped the wrapper")
+      `),
+        { vm }
+      )
+      assert.equal(run.status, "PASS")
+    })
+
+    it("remembers which equal object a repeated reference points to", async () => {
+      const run = await checkSource(
+        model(`
+        const a={}, b={}, target=c.maybe("key")?a:b
+        c.dedup([a,b,target])
+        c.assert(target!==a,"lost")
+      `),
+        { vm }
+      )
+      expect(run.counterexamples).toMatchObject([{ message: "lost", decisions: [1] }])
+    })
+
+    it("keeps a pending operand when a generator runs later", async () => {
+      const source = `export default ({ stateKey, choose, step, assert }) => {
+        const q=[]
+        stateKey(()=>q)
+        q.push(choose("n",[0,1]))
+        function* walk() { step("in"); yield 0 }
+        const w=walk()
+        const total=q.pop()+w.next().value
+        assert(total===0,"lost")
+      }`
+      const run = await checkSource(source, { vm })
+      expect(run.counterexamples).toMatchObject([{ message: "lost", decisions: [1] }])
+    })
+
+    it("keeps a pending return across generator cleanup", async () => {
+      const source = model(`
+        c.stateKey(()=>0)
+        const cleanup=function*(){c.step("release");yield}
+        const it=cleanup()
+        try { if(!c.maybe("commit")) return } finally { it.next() }
+        c.assert(false,"continued")
+      `)
+      expect((await checkSource(source, { vm })).counterexamples).toMatchObject([
+        { message: "continued", decisions: [1] },
+      ])
+    })
+
+    it("skips visits inside async helpers and functions they call", async () => {
+      const run = await checkSource(
+        model(`
+        c.stateKey(()=>0)
+        function tick(){c.step("inside")}
+        async function work(){ c.step("work"); tick() }
+        work()
+      `),
+        { vm }
+      )
+      assert.equal(run.status, "PASS")
+      assert.equal(run.metrics.unsafeStateSkips, 2)
+    })
+
+    for (const pause of ["", 'c.yield("start",{id})']) {
+      it(`retires a throwing actor before another join ${pause}`, async () => {
+        const source = model(`
+          const {stateKey, spawn, step, join, assert}=c
+          let crashes=0, last=null
+          stateKey(()=>[crashes,last])
+          for (const id of [0,1]) spawn("w"+id,()=>{
+            ${pause}
+            if(!crashes){crashes++; throw Error("crash")}
+            step("survived")
+            last=id
+          })
+          try{join()}catch{join()}
+          assert(last!==0,"w0 won")
+        `)
+        const run = await checkSource(source, { vm })
+        const failure = run.counterexamples[0]
+        assert.isDefined(failure)
+        assert.equal(failure.message, "w0 won")
+        const step = failure.trace.find((e) => e.kind === "step" && e.event === "survived")
+        expect(step?.frames?.map((f) => f.status)).toEqual(["running", "done"])
+        assert.deepEqual((await replay(source, failure.decisions, { vm })).counterexamples, run.counterexamples)
+      })
+    }
+
+    for (const [name, src] of [
+      ["model", 'export default function* model(c){c.assert(false,"never ran")}'],
+      ["actor", model('c.maybe("bit"); c.spawn("a",function*(){c.assert(false,"never ran")})')],
+      ["bound actor", model('function* worker(){yield 1}; c.spawn("a",worker.bind(null))')],
+      [
+        "model with a replaced prototype",
+        "function* run(c){c.assert(false,'lost')}; run.prototype={};export default run",
+      ],
+      [
+        "bound actor with a replaced prototype",
+        model('function* run(){yield 1}; run.prototype={}; c.spawn("a",run.bind(null))'),
+      ],
+      [
+        "bound async generator with a replaced prototype",
+        model('async function* run(){yield 1}; run.prototype={}; c.spawn("a",run.bind(null))'),
+      ],
+      [
+        "bound generator with a custom tag",
+        model('function* run(){yield 1}; run.prototype={[Symbol.toStringTag]:"Other"}; c.spawn("a",run.bind(null))'),
+      ],
+      ["async generator", model('c.spawn("a",async function*(){yield 1})')],
+    ] as const) {
+      it(`refuses a generator as the ${name}`, async () => {
+        await expect(checkSource(src, { vm })).rejects.toThrow(/must not be a generator/)
+      })
+    }
+
+    it("does not read a returned object's custom tag to check for a generator", async () => {
+      const run = await checkSource(
+        model(`
+        let reads=0
+        c.spawn("actor",()=>({get [Symbol.toStringTag](){reads++;return "Generator"}}))
+        c.spawn("custom",()=>({get [Symbol.toPrimitive](){reads++;return ()=>""}}))
+        c.spawn("string",()=>({get toString(){reads++;return ()=>""}}))
+        c.spawn("null",()=>Object.create(null))
+        c.join()
+        c.assert(!reads,"tag read")
+      `),
+        { vm }
+      )
+      assert.equal(run.status, "PASS")
+    })
+
+    it("skips an argument when the helper has been reassigned", async () => {
+      const run = await checkSource(
+        model(`
+        function apply(x) {}
+        let n=0
+        apply=x=>{n=x}
+        c.stateKey(()=>n)
+        apply(c.choose("n",[0,1]))
+        c.assert(!n,"lost")
+      `),
+        { vm }
+      )
+      expect(run.counterexamples).toMatchObject([{ message: "lost" }])
+      assert.isAbove(run.metrics.unsafeStateSkips ?? 0, 0)
+    })
+
+    it("prints thrown null as a JavaScript value", async () => {
+      const run = await checkSource(model('if(c.maybe("bad"))throw null'), { vm })
+      expect(run.counterexamples).toMatchObject([{ message: "Uncaught null", exception: true, decisions: [1] }])
+    })
+
+    it("keeps ordinary application errors distinct from unsupported operations", async () => {
+      const run = await checkSource(model('if(c.maybe("bad"))throw new TypeError("Refunds are not supported.")'), {
+        vm,
+      })
+      expect(run.counterexamples).toMatchObject([
+        { message: "Uncaught TypeError: Refunds are not supported.", exception: true },
+      ])
+    })
 
     it("closes the graph for two workers sharing one body", async () => {
       const run = await checkSource(

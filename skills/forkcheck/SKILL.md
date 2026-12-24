@@ -21,12 +21,12 @@ Choose `--strategy hybrid|dfs|bfs`. The default `hybrid` searches shallow layers
 
 ## CheckAPI
 
-- `check.spawn(name, body, { daemon: true })` creates a synchronous actor. Omit the options for ordinary actors. Only use a daemon for a consumer that can legitimately remain blocked.
+- `check.spawn(name, body, { daemon: true })` creates a synchronous actor. Use ordinary functions for the model and its actors. Generator functions are rejected. Omit the options for ordinary actors. Only use a daemon for a consumer that can legitimately remain blocked.
 - `check.yield(event?, detail?)` suspends the current actor. A plain object captures locals. `check.waitUntil(predicate)` pauses only while the predicate is false. If it already holds, the actor continues immediately. Use `yield()` to give another actor a turn. `check.join()` runs actors before a final assertion. An ordinary actor still blocked at quiescence fails with a deadlock.
 - `check.choose(label, options)` forks over a nonempty list. `check.maybe(label)` tries false and true. `check.assume(condition)` discards impossible branches.
 - `check.stateKey(() => [phase, count])` merges equivalent states at choices, steps, actor turns, and completion. Include every value that can affect future behavior, especially hidden locals and loop positions. An incomplete key can hide bugs. Check a known failing case first. Register the reader once. Keep consumed operands in the projection until the expression finishes. Use acyclic data without getters. Property order and shared references matter. ForkCheck encodes the ordered options together with the projection and skips the visit if an option cannot be encoded. Include any other relevant identity comparisons in the key. Check `metrics.unknownSiteSkips` for calls whose source positions were unavailable and `metrics.unsafeStateSkips` for skipped visits such as those in cleanup. Replay skips pruning by key.
 - `check.dedup(key)` uses only your key. Include the actor, its position and every other detail needed to distinguish different futures.
-- `check.watch(() => ({ ... }))` snapshots shared state at steps and failures. `check.step(event)` records an event without yielding. `check.locals({ ... })` records actor-local values.
+- `check.watch(() => ({ ... }))` snapshots shared state at steps and failures. `check.step(event)` records an event without yielding. `check.locals({ ... })` and a plain object at `yield` capture snapshots. Include live objects in your key when another actor can change them or their identity relative to other projected values matters.
 - `check.assert(condition, message)` fails the current branch. `check.exploreAsync(asyncWork, verdict, { maxBranches, microtaskOrder })` explores Promise schedules. The verdict receives the returned value and schedule and returns `null` for success or a failure message.
 
 ## Two workers and a lost acknowledgment
@@ -77,7 +77,7 @@ export default function model(check: CheckAPI) {
 }
 ```
 
-Look for `warnings` even when a check passes. An unhandled background rejection can leave the verdict unchanged. Await work whose failure matters. Uncaught exceptions after a choice or schedule decision include replay decisions.
+Look for `warnings` even when a check passes. An unhandled background rejection can leave the verdict unchanged. Repeated warnings at the same location include a `count`. Await work whose failure matters. Uncaught exceptions after a choice or schedule decision include replay decisions.
 
 The callback runs at arrival. A throw rejects the Promise. If a catch block starts another `check.io`, the retry becomes eligible on that path. Test an atomic increment at the write and confirm the store supports it.
 
@@ -106,7 +106,7 @@ The deterministic, confined VM runs pure JS and erasable TypeScript. File checks
 
 Call the API through the default export's parameter, its destructured methods, or a local alias. Calls in helpers outside the default export, or through a property such as `ctx.check`, have no line number, and `stateKey` never merges states there.
 
-Inside the default export, use a function declaration or a `const` function for a shared helper. Use it only in direct calls or as an actor body. Project any arguments and caller positions that affect what happens next. ForkCheck skips automatic reduction in `finally`, in expressions with unaccounted operands and in helpers with any such caller or an unknown caller. These rules also cover suspended actors and joins. Avoid calling the model recursively, which can disable automatic reduction throughout the model.
+Inside the default export, use a function declaration or a `const` function for a shared helper. Use it only in direct calls or as an actor body. Project any arguments and caller positions that affect what happens next. ForkCheck skips automatic reduction in `finally`, in expressions with unaccounted operands and in generator and async helpers and in helpers with any such caller or an unknown caller, including callbacks passed to `forEach` and actors returned by a factory. These rules also cover suspended actors and joins. Recursion and circular imports back to the model can disable automatic reduction throughout the model. Move choices with pending arguments, array elements or template substitutions to their own statements. Calls like `s.ok = check.maybe("ok")` can reduce with a `const` receiver.
 
 The VM differs from JavaScript in ways that can change a verdict:
 

@@ -175,16 +175,17 @@ const rewriteModel = Effect.fnUntraced(function* rewriteModel(module: ModelModul
   const entry = entryFunctionOf(rewrite, program, entryName)
   const entryLocation = locationOf(entry ?? program.body[0] ?? program, module)
   const modules = module.requests.length === 0 ? undefined : options.modules
+  const guards = options.callSiteHook?.includeSite ? `${rewrite.binding}Sites` : ""
   const edits =
     entry === undefined || options.callSiteHook === undefined
       ? []
-      : callSiteEdits(entry, js, options.callSiteHook, program)
+      : callSiteEdits(entry, js, options.callSiteHook, program, guards)
   const callSites = edits.map(
     ({ line, column, start, end, text }) => new CallSiteInsertion({ line, column, length: text.length - (end - start) })
   )
 
   if (modules !== undefined) {
-    const result = yield* bundleModules({ ...module, js: applyEdits(js, edits) }, modules)
+    const result = yield* bundleModules({ ...module, js: applyEdits(js, edits) }, modules, guards)
 
     if (!result.hasEntry) {
       return yield* missingEntry(module)
@@ -210,7 +211,7 @@ const rewriteModel = Effect.fnUntraced(function* rewriteModel(module: ModelModul
   )
 
   const required = {
-    source: `function() {\n${applyEdits(js, [...rewrite.edits, ...edits])}\n;return ${entryName};\n}`,
+    source: `function(${guards}) {\n${applyEdits(js, [...rewrite.edits, ...edits])}\n;return ${entryName};\n}`,
     entryName,
     entryLocation,
     lineOffset: 1,

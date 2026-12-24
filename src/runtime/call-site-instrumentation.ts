@@ -21,6 +21,9 @@ import type {
 } from "acorn"
 import { Predicate } from "effect"
 
+import { reductionOwner } from "./reduction-position.ts"
+import type { ReadGuard } from "./reduction-position.ts"
+
 export interface CallSiteHook {
   readonly hook: string
   readonly includeSite?: boolean
@@ -187,61 +190,6 @@ type Bindings = Map<string, Binding>
 
 const apiBinding: Binding = { kind: "api" }
 
-// Return the enclosing function only if no pending completion or operand
-// would be lost by reducing here. Check the caller of that function later.
-const reductionOwner = (
-  call: CallExpression,
-  ancestors: readonly AnyNode[],
-  bindings: Bindings,
-  immediateChoice: boolean
-): FunctionNode | undefined => {
-  let child: AnyNode = call
-  let inExpression = true
-  for (let i = ancestors.length - 1; i >= 0; i--) {
-    const node = ancestors[i]
-    if (!node) return undefined
-    if (isFunctionNode(node)) return child === node.body ? node : undefined
-    if (node.type === "TryStatement" && child === node.finalizer) return undefined
-    if (inExpression) {
-      if (node.type.endsWith("Statement") || node.type === "VariableDeclarator") {
-        inExpression = false
-      } else if (node.type === "AssignmentExpression" && node.left.type === "Identifier") {
-        // In count += c.maybe("bit") ? 1 : 0 the projection still sees
-        // the old value. A join or yield could let another actor change it.
-        const first = child === call || (child.type === "ConditionalExpression" && child.test === call)
-        if (
-          node.operator !== "=" &&
-          (!immediateChoice || !first || call.arguments.some((arg) => arg.type !== "Literal"))
-        )
-          return undefined
-      } else if (node.type === "BinaryExpression") {
-        if (child !== node.left) return undefined
-      } else if (node.type === "CallExpression") {
-        if (child !== node.callee) return undefined
-      } else if (node.type === "MemberExpression") {
-        // In moves[c.choose(...)] the receiver has already been evaluated.
-        // Only a stable binding is still available to the projection.
-        if (
-          child !== node.object &&
-          !(node.object.type === "Identifier" && bindings.get(node.object.name)?.kind === "constant")
-        )
-          return undefined
-      } else if (
-        node.type !== "ChainExpression" &&
-        node.type !== "UpdateExpression" &&
-        node.type !== "UnaryExpression" &&
-        node.type !== "ConditionalExpression" &&
-        node.type !== "LogicalExpression" &&
-        node.type !== "SequenceExpression"
-      ) {
-        return undefined
-      }
-    }
-    child = node
-  }
-  return undefined
-}
-
 /**
  * Marks the API calls in the entry function. It follows a name only while it can't stand for anything else: the
  * parameter, its destructured methods, and local aliases that nothing reassigns. Calls it can't follow stay unmarked.
@@ -250,7 +198,8 @@ export const callSiteEdits = (
   entry: FunctionNode,
   js: string,
   hook: CallSiteHook,
-  program: Program
+  program: Program,
+  guards: string
 ): CallSiteEdit[] => {
   const methods = new Set(hook.methods)
   const edits: CallSiteEdit[] = []
@@ -298,7 +247,10 @@ export const callSiteEdits = (
     const binding = callee.type === "Identifier" ? bindings.get(callee.name) : undefined
     const method = binding?.kind === "method" ? binding.method : member?.property.name
     if (method === undefined) return
-    const owner = hook.includeSite ? reductionOwner(call, ancestors, bindings, method === "maybe") : undefined
+    const reads: ReadGuard[] = []
+    const owner = hook.includeSite
+      ? reductionOwner(call, ancestors, bindings, method === "maybe" || method === "choose", reads)
+      : undefined
     if (method === "spawn") {
       spawns.add(call)
       const body = call.arguments[1]
@@ -308,6 +260,12 @@ export const callSiteEdits = (
       // The guest reserves -3 for an incomplete control position. Keep the
       // actual source line for traces even when a visit must be skipped.
       const position = owner && reducible.has(owner) ? site.start : -3
+      if (position > 0) {
+        for (const { receiver, key, method } of reads) {
+          push(receiver.start, receiver.start, `${guards}.read(${position},`, receiver.loc?.start)
+          push(receiver.end, receiver.end, `,${JSON.stringify(key)},${method})`, receiver.loc?.end)
+        }
+      }
       return `(${site.loc?.start.line ?? 0}${hook.includeSite ? `,${position}` : ""})`
     }
     if (callee.type === "Identifier" && binding?.kind === "method") {
@@ -398,7 +356,9 @@ export const callSiteEdits = (
     const bindings = scoped(outer, lexicalNamesIn(statements))
     for (const statement of statements) {
       if (statement.type === "VariableDeclaration") follow(statement, bindings)
-      if (statement.type === "FunctionDeclaration") bindings.set(statement.id.name, { kind: "helper", fn: statement })
+      if (statement.type === "FunctionDeclaration" && !reassigned(statement.id.name)) {
+        bindings.set(statement.id.name, { kind: "helper", fn: statement })
+      }
     }
     return bindings
   }
@@ -478,7 +438,13 @@ export const callSiteEdits = (
   while (changed) {
     changed = false
     for (const [fn, uses] of callers) {
-      if (fn !== entry && !reducible.has(fn) && [...uses].every((owner) => owner && reducible.has(owner))) {
+      if (
+        fn !== entry &&
+        !fn.generator &&
+        !fn.async &&
+        !reducible.has(fn) &&
+        [...uses].every((owner) => owner && reducible.has(owner))
+      ) {
         reducible.add(fn)
         changed = true
       }

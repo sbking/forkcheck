@@ -113,6 +113,24 @@ for (const vm of vms) {
     expect((await checkSource(handled, { vm })).warnings).toBeUndefined()
   })
 
+  it(`counts identical warnings without combining different rejections on ${vm}`, async () => {
+    const source = `export default c=>{
+      c.maybe("a");c.maybe("b")
+      c.exploreAsync(async()=>{
+        Promise.reject(new Error("one"))
+        Promise.reject(new Error("two"))
+        return 1
+      },()=>null)
+    }`
+    const run = await checkSource(source, { vm })
+    assert.equal(run.status, "PASS")
+    expect(run.warnings?.map((w) => w.count)).toEqual([4, 4])
+    const output = formatResult(run)
+    expect(output.match(/^Warning.*\(4 occurrences\)/gm)).toHaveLength(2)
+    expect(output).toMatch(/Warning.*one/)
+    expect(output).toMatch(/Warning.*two/)
+  })
+
   it(`marks a partial async fork and preserves the selected leaf on ${vm}`, async () => {
     const source = `export default c => {
       c.exploreAsync(async () => Promise.race([c.io("a", () => 0),c.io("b", () => 1)]),
