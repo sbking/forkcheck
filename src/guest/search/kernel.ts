@@ -6,6 +6,7 @@ import {
   encodeKey,
   isPlainObject,
   isThenable,
+  modelErrorMessage,
   prettyOptionValue,
   safeEncodeJson,
   scheduleTreeCounts,
@@ -116,6 +117,7 @@ export function sliceBounds() {
 
 interface SiteGuards {
   reentrant(): void
+  index(site: number, value: unknown): unknown
   read(site: number, receiver: unknown, key: string, method: boolean): unknown
 }
 
@@ -199,22 +201,28 @@ export function runModel(Search: SearchEffect, loadModel: (sites: SiteGuards) =>
   const unsafeReads = new Set<number>()
   const push = Array.prototype.push
   const add = Set.prototype.add
+  const has = Set.prototype.has
+  const descriptor = Object.getOwnPropertyDescriptor
   const sites: SiteGuards = {
     reentrant() { reentrant = true },
+    index(site, value) {
+      if (typeof value !== "string" && typeof value !== "number") add.call(unsafeReads, site)
+      return value
+    },
     read(site, receiver, key, method) {
-      // Check *before* the read. A getter can delete itself or return different
-      // functions. Once unsafe, keep this site disabled even across re-entry.
-      if (stateReader !== null && typeof receiver === "object" && receiver !== null) {
-        const own = Object.getOwnPropertyDescriptor(receiver, key)
+      // Check *before* the read, even before registration. A getter can
+      // register a reader itself, delete itself or return different functions.
+      if (typeof receiver === "object" && receiver !== null) {
+        const own = descriptor(receiver, key)
         if (!method && own && Object.hasOwn(own, "value")) return receiver
         if (method && !own) {
           const proto = Object.getPrototypeOf(receiver)
           const builtin = key === "push" && proto === Array.prototype ? push :
             key === "add" && proto === Set.prototype ? add : undefined
-          if (builtin && Object.getOwnPropertyDescriptor(proto, key)?.value === builtin) return receiver
+          if (builtin && descriptor(proto, key)?.value === builtin) return receiver
         }
       }
-      unsafeReads.add(site)
+      add.call(unsafeReads, site)
       return receiver
     },
   }
@@ -311,7 +319,7 @@ export function runModel(Search: SearchEffect, loadModel: (sites: SiteGuards) =>
       return
     }
     if (callbackDepth > 0) return
-    if (reentrant || unsafeReads.has(site) || site === -3 || activeJoin === -3 || frames.some(frame =>
+    if (reentrant || has.call(unsafeReads, site) || site === -3 || activeJoin === -3 || frames.some(frame =>
       frame.status !== "done" && (frame.site === -3 || (frame.locals !== null && frame.localKey === null)))) {
       hooks.skipped?.(false)
       return
@@ -910,7 +918,7 @@ export function runModel(Search: SearchEffect, loadModel: (sites: SiteGuards) =>
   }
 
   const api: GuestAPI = {
-    __at: (line, site) => new LineAPI(line, site),
+    __at: Object.assign((line: number, site?: number) => new LineAPI(line, site), { descriptor }),
     spawn: (actor, body, options) => spawnAt(0, actor, body, options),
     join: () => joinAt(0),
     yield: (event, detail) => yieldAt(0, event, detail),
@@ -959,7 +967,7 @@ export function runModel(Search: SearchEffect, loadModel: (sites: SiteGuards) =>
     terminal = "fail"
     const stack = error instanceof Error ? Object.getOwnPropertyDescriptor(error, "stack")?.value : undefined
     // Formatting a thrown object via String could call back into the model.
-    const message = typeof stack === "string" && stack ? stack.split("\n    at ")[0]
+    const message = typeof stack === "string" && stack ? modelErrorMessage(stack.split("\n    at ")[0] ?? stack)
       : error !== null && (typeof error === "object" || typeof error === "function") ? safeEncodeJson(error) : String(error)
     guard.check()
     hooks.fail(`Uncaught ${message}`, session, typeof stack === "string" ? stack : "")

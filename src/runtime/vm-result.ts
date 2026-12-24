@@ -1,5 +1,6 @@
 import { Effect, Schema } from "effect"
 
+import { modelErrorMessage } from "../guest/search/encoding.ts"
 import type { VmError } from "./errors.ts"
 import { SourceLocation } from "./source-location.ts"
 import { VmBudgetExceededError } from "./vm-budget-exceeded-error.ts"
@@ -45,7 +46,7 @@ export const settleVmResult = (result: VmResult): Effect.Effect<unknown, VmError
   if (!result.ok) {
     return result.error.kind === TimeoutDiagnosticKind
       ? Effect.fail(new VmBudgetExceededError({ budget: "time", message: result.error.message }))
-      : Effect.fail(new VmExecutionError(result.error))
+      : Effect.fail(new VmExecutionError({ ...result.error, message: modelErrorMessage(result.error.message) }))
   }
 
   if (result.valueTruncated === true) {

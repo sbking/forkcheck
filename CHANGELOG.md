@@ -20,7 +20,7 @@
 - `export const a = 1, b = 2` works in models that use imports. It used to fail with "Unknown identifier 'b'".
 - The words `module` and `namespace` no longer make valid TypeScript fail, for example in a comment above `value! / 2`. A namespace inside `declare namespace` works too.
 - Traces and `stateKey` now recognize destructured methods and local aliases of `check` and its methods.
-- Choices assigned to fields of a `const` object or passed directly to a fixed helper or array `push` can still merge states. ForkCheck skips visits with pending arguments or operands, mutable receivers, generator or async helpers and uncertain callers such as `forEach` callbacks and actor factories. These searches may hit a limit sooner.
+- Choices assigned to fields of a `const` object, including a `for...of` binding, or passed directly to a fixed helper or array `push` can still merge states. ForkCheck skips visits with unaccounted arguments or operands, mutable receivers, generator or async helpers and uncertain callers such as `forEach` callbacks and actor factories. These searches may hit a limit sooner.
 - Imports from `.` and `..` work. An import that ends in a slash no longer finds a file beside the missing directory.
 - `--timeout-ms` above 2147483647 no longer times out at once on the TypeScript VM.
 - A timeout message says how to get partial counts.

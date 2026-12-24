@@ -190,15 +190,29 @@ type Bindings = Map<string, Binding>
 const unmarked = "function(){return this}"
 
 const apiBinding: Binding = { kind: "api" }
+const constant: Binding = { kind: "constant" }
+
+// Non-computed names do not read the binding. Shorthand properties do.
+const isPropertyName = (node: Identifier, parent?: AnyNode) => {
+  if (parent?.type === "MemberExpression") return !parent.computed && parent.property === node
+  if (parent?.type === "Property" && parent.shorthand) return false
+  return (
+    (parent?.type === "Property" || parent?.type === "MethodDefinition" || parent?.type === "PropertyDefinition") &&
+    !parent.computed &&
+    parent.key === node
+  )
+}
 
 /**
  * Wraps a model so its marked calls reach the method their object holds when they run. The model can replace a method,
  * or copy the API with another one, even through a helper. Such a call runs unmarked, and later calls keep their lines
  * but no site: a replaced method can run a callback more often than the compiler assumed, so states can't merge.
+ * Inspect the descriptor without invoking a getter. A getter can change an operand even when it returns the original
+ * method. The guest supplies the intrinsic so a binding named Object in the model cannot shadow it.
  */
 export const checkedModel = (model: string, { hook }: CallSiteHook): string =>
   `(model=>typeof model!=="function"?model:api=>{const original={...api},at=api.${hook};let replaced=false;` +
-  `api.${hook}=function(line,site,method){if(method===undefined||this[method]===original[method])` +
+  `api.${hook}=function(line,site,method){if(method===undefined||at.descriptor(this,method)?.value===original[method])` +
   `return at(line,replaced?0:site);replaced=true;return this};return model(api)})(${model})`
 
 /**
@@ -248,12 +262,11 @@ export const callSiteEdits = (
     if (binding?.kind !== "helper") return
     const parent = ancestors.at(-1)
     if (parent?.type === "VariableDeclarator" && parent.id === node) return
-    if (parent?.type === "MemberExpression" && !parent.computed && parent.property === node) return
-    if (parent?.type === "Property" && !parent.computed && parent.key === node && !parent.shorthand) return
+    if (isPropertyName(node, parent)) return
     const direct =
       parent?.type === "CallExpression" &&
       (parent.callee === node || (spawns.has(parent) && parent.arguments[1] === node))
-    addCaller(binding.fn, direct ? reductionOwner(parent, ancestors.slice(0, -1), bindings, false) : undefined)
+    addCaller(binding.fn, direct ? reductionOwner(parent, ancestors.slice(0, -1), bindings, "helper") : undefined)
   }
 
   const instrument = (call: CallExpression, bindings: Bindings) => {
@@ -264,22 +277,45 @@ export const callSiteEdits = (
     if (method === undefined) return
     const reads: ReadGuard[] = []
     const owner = hook.includeSite
-      ? reductionOwner(call, ancestors, bindings, method === "maybe" || method === "choose", reads)
+      ? reductionOwner(call, ancestors, bindings, method === "maybe" || method === "choose" ? "choice" : "other", reads)
       : undefined
     if (method === "spawn") {
       spawns.add(call)
       const body = call.arguments[1]
       if (body && isFunctionNode(body)) addCaller(body, owner)
     }
+    const statement = reads.length ? ancestors.findLast((node) => node.type === "ExpressionStatement") : undefined
     const mark = (site: Identifier) => {
       // The guest reserves -3 for an incomplete control position. Keep the
       // actual source line for traces even when a visit must be skipped.
       // The proof also relies on `spawn` starting its body once, which a replacement need not do.
       const position = owner && !apiReplaced && reducible.has(owner) ? site.start : -3
       if (position > 0) {
-        for (const { receiver, key, method } of reads) {
-          push(receiver.start, receiver.start, `${guards}.read(${position},`, receiver.loc?.start)
-          push(receiver.end, receiver.end, `,${JSON.stringify(key)},${method})`, receiver.loc?.end)
+        for (const read of reads) {
+          const { receiver } = read
+          if (read.kind === "method") {
+            // Leave the original callee in the VM's diagnostics. A leading
+            // parenthesis could join this statement to the previous line.
+            const { span, key } = read
+            const wrap = statement?.start !== span.start
+            const name = js.slice(receiver.start, receiver.end)
+            push(
+              span.start,
+              span.start,
+              `${wrap ? "(" : ""}${guards}.read(${position},${name},"${key}",true),`,
+              span.loc?.start
+            )
+            if (wrap) push(span.end, span.end, ")", span.loc?.end)
+          } else {
+            const index = read.kind === "index"
+            push(
+              receiver.start,
+              receiver.start,
+              `${guards}.${index ? "index" : "read"}(${position},`,
+              receiver.loc?.start
+            )
+            push(receiver.end, receiver.end, index ? ")" : `,${JSON.stringify(read.key)},false)`, receiver.loc?.end)
+          }
         }
       }
       return `${site.loc?.start.line ?? 0}${hook.includeSite ? `,${position},"${method}"` : ""}`
@@ -339,6 +375,8 @@ export const callSiteEdits = (
     const fixed = declaration.kind === "const"
 
     for (const { id, init, end, loc } of declaration.declarations) {
+      // This includes destructured names and for-of bindings with no initializer.
+      if (fixed) for (const name of patternNames(id)) bindings.set(name, constant)
       if (init === null || init === undefined) continue
       const source = init.type === "Identifier" ? bindings.get(init.name) : undefined
       let api = init.type === "Identifier" && source?.kind === "api" ? init.name : undefined
@@ -353,8 +391,8 @@ export const callSiteEdits = (
         } else if (member !== undefined && !member.optional) {
           api = member.object.name
           names = [[id.name, member.property.name]]
-        } else if (fixed) {
-          bindings.set(id.name, isFunctionNode(init) ? { kind: "helper", fn: init } : { kind: "constant" })
+        } else if (fixed && isFunctionNode(init)) {
+          bindings.set(id.name, { kind: "helper", fn: init })
         }
       } else if (id.type === "ObjectPattern" && api !== undefined) {
         names = methodsIn(id, fixed)
@@ -450,6 +488,13 @@ export const callSiteEdits = (
     if (!bindings.has(name) && !entry.params.some((param) => patternNames(param).includes(name)))
       bindings.set(name, { kind: "helper", fn: entry })
   }
+  const shadowed = new Set([...ownNamesOf(entry), ...varNamesIn(entry.body)])
+  for (const node of declarationsIn(program)) {
+    if (node?.type !== "VariableDeclaration" || node.kind !== "const") continue
+    for (const { id } of node.declarations) {
+      for (const name of patternNames(id)) if (!shadowed.has(name) && !bindings.has(name)) bindings.set(name, constant)
+    }
+  }
   if (bindings.size > 0) visitFunction(entry, bindings, true)
   if (!callers.has(entry) && !referencedOutsideEntry(program, entry, names)) reducible.add(entry)
 
@@ -521,7 +566,7 @@ const entryNames = (program: Program, entry: FunctionNode) => {
 // A top-level helper or a stored callback can also invoke the entry again.
 // Merely defining, aliasing or exporting the entry doesn't call it.
 const referencedOutsideEntry = (program: Program, entry: FunctionNode, names: ReadonlySet<string>) => {
-  const referenced = (node: AnyNode): boolean => {
+  const referenced = (node: AnyNode, parent?: AnyNode): boolean => {
     if (node === entry || node.type === "ExportSpecifier") return false
     if (node.type === "ExportDefaultDeclaration" && node.declaration.type === "Identifier") return false
     if (
@@ -531,8 +576,8 @@ const referencedOutsideEntry = (program: Program, entry: FunctionNode, names: Re
       (node.init === entry || node.init?.type === "Identifier")
     )
       return false
-    if (node.type === "Identifier") return names.has(node.name)
-    return childrenOf(node).some(referenced)
+    if (node.type === "Identifier") return names.has(node.name) && !isPropertyName(node, parent)
+    return childrenOf(node).some((child) => referenced(child, node))
   }
   return names.size > 0 && referenced(program)
 }

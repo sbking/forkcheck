@@ -122,6 +122,109 @@ for (const vm of vms) {
       })
     }
 
+    for (const [name, top] of [
+      ["object key", 'const request={model:"sonnet",retries:2}'],
+      ["member", 'const name=JSON.parse(\'{"model":"sonnet"}\').model'],
+      ["class method", "class Store{ model(){} }"],
+      ["class field", "class Store{ model=1 }"],
+    ]) {
+      it(`ignores an unrelated ${name} named like the entry`, async () => {
+        const source = top + "\n" + ring
+        const run = await checkSource(source, { vm, maxBranches: 8, maxDepth: 8 })
+        assert.equal(run.status, "PASS")
+        assert.equal(run.metrics.statesVisited, 3)
+      })
+    }
+
+    it("reduces a module constant", async () => {
+      const source = "const s={n:0}\n" + model('c.stateKey(()=>s);while(true) s.n=c.choose("v",[0,1,2])')
+      const run = await checkSource(source, { vm, maxBranches: 12, maxDepth: 8 })
+      assert.equal(run.status, "PASS")
+      assert.equal(run.metrics.statesVisited, 3)
+    })
+
+    for (const [name, params, decl] of [
+      ["parameter", "c,t", ""],
+      ["var", "c", "var t"],
+    ]) {
+      it(`respects a ${name} shadowing a module constant`, async () => {
+        const source = `const t={}
+        export default function model(${params}){
+          ${decl}
+          const a={n:0}, b={n:0}
+          t=c.maybe("side")?b:a
+          c.stateKey(()=>[a,b,t])
+          t.n=(t=a,c.choose("z",[1,1]))
+          c.assert(!b.n,"lost")
+        }`
+        expect((await checkSource(source, { vm })).counterexamples).toMatchObject([{ message: "lost" }])
+      })
+    }
+
+    for (const [name, replace] of [
+      ["reassigned parameter", "c={...c,spawn:mine}"],
+      ["replaced method", "Object.assign(c,{spawn:mine})"],
+    ]) {
+      it(`keeps a pending value across a ${name}`, async () => {
+        const source = model(`
+          const {step}=c, q=[c.choose("d",[0,1])]
+          let out=0
+          c.stateKey(()=>[q,out])
+          const mine=(name,body)=>{out=q.pop()+(body(),0)}
+          ${replace}
+          c.spawn("w",()=>step("inside"))
+          c.assert(!out,"lost")
+        `)
+        expect((await checkSource(source, { vm })).counterexamples).toMatchObject([{ message: "lost" }])
+      })
+    }
+
+    it("keeps the rest of an optional chain conditional", async () => {
+      const source = model(`
+        const seen=null
+        const n=seen?.push(c.maybe("id")).length
+        c.assert(n===undefined,"unexpected length")
+      `)
+      const run = await checkSource(source, { vm })
+      assert.equal(run.status, "PASS")
+      assert.equal(run.metrics.branches, 1)
+    })
+
+    it("does not call a check getter to identify a method", async () => {
+      const source = model(`
+        let n=c.choose("d",[0,1]), reads=0
+        const pick=c.choose
+        c.stateKey(()=>[n,reads])
+        Object.defineProperty(c,"choose",{get(){reads++; n=0; return pick}})
+        const t=n+c.choose("z",[0,0])
+        c.assert(reads===1,"repeated getter")
+        c.assert(!t,"lost")
+      `)
+      expect((await checkSource(source, { vm })).counterexamples).toMatchObject([{ message: "lost" }])
+    })
+
+    for (const [name, setup, invoke] of [
+      ["statement", "", "seen.push"],
+      ["return", "c.stateKey(()=>0)", "return seen.push"],
+    ]) {
+      it(`reports the original method name in a ${name}`, async () => {
+        const source = model(`${setup}\nconst seen=new Set()\n${invoke}(c.choose("id",[1,2]))`)
+        const run = await checkSource(source, { vm })
+        assert.include(run.counterexamples[0]?.message ?? "", "seen.push is not a function")
+        assert.notInclude(JSON.stringify(run.counterexamples), "__forkcheck")
+      })
+    }
+
+    it("omits the call-site hook from errors for non-callable check methods", async () => {
+      await expect(checkSource(model('c.maybe=1; c.maybe("fee")'), { vm })).rejects.toThrow(
+        /TypeError: c\.maybe is not a function/
+      )
+      const source = model('c.maybe("start"); c.maybe=1; const {maybe}=c; maybe("fee")')
+      expect((await checkSource(source, { vm })).counterexamples).toMatchObject([
+        { message: "Uncaught TypeError: maybe is not a function." },
+      ])
+    })
+
     it("leaves a reassigned let alias alone", async () => {
       const run = await checkSource(
         model(`
@@ -535,6 +638,13 @@ for (const vm of vms) {
       ["export default function model(c, inner = false)", "", "model(c, true)"],
       ["const model = (c, inner = false) =>", "const again = model; export default again", "again(c, true)"],
       ["export default function model(c, inner = false)", "function cleanup(c) { model(c, true) }", "cleanup(c)"],
+      ["export default function model(c, inner = false)", "const obj={model}", "obj.model(c,true)"],
+      ["export default function model(c, inner = false)", 'let run; const obj={[(run=model,"key")]:1}', "run(c,true)"],
+      [
+        "export default function model(c, inner = false)",
+        "class Store{ model(c){ model(c,true) }}",
+        "new Store().model(c)",
+      ],
     ]) {
       it(`keeps a pending return when cleanup re-enters via ${invoke}`, async () => {
         const source = `${entry} {
