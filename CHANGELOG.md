@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 - 2026-12-23
 
-- **A model could pass when it should fail.** After an actor paused, it kept its own copy of any object it had created, so changes by other actors through a shared reference were missed. The same fault could report a false failure or deadlock, including when an actor waited for a variable its child changes. Both VMs were affected. Re-run models where an actor creates an object or variable, shares it with another actor and then uses it after `yield` or `waitUntil`.
-- `--json` output over 64 KB is no longer cut off when you pipe it and the search finds a counterexample.
+- **A model could pass when it should fail.** After an actor paused, it kept its own copy of the objects it had created, so changes by other actors through a shared reference were missed. The same fault could report a false failure or deadlock, including when an actor waited for a variable its child changes. Both VMs were affected. Re-run models where an actor creates an object or variable, shares it with another actor and then uses it after `yield` or `waitUntil`.
+  One rare case remains: if two actors share a built-in iterator, such as `list.values()`, and one pauses while looping over it, that loop keeps its own position. Share the array or an index instead.
+- Large output is no longer cut off when you pipe it and the check does not pass.
 
 ## 0.2.1 - 2026-12-23
 

@@ -1,6 +1,6 @@
 {
   "name": "forkcheck",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": false,
   "description": "Find and replay concurrency bugs in JavaScript and TypeScript models",
   "homepage": "https://forkscript.com/forkcheck/web/",
@@ -74,11 +74,11 @@
     "vitest": "5.1.2"
   },
   "optionalDependencies": {
-    "@forkcheck/runner-darwin-arm64": "0.2.1",
-    "@forkcheck/runner-darwin-x64": "0.2.1",
-    "@forkcheck/runner-linux-arm64": "0.2.1",
-    "@forkcheck/runner-linux-x64": "0.2.1",
-    "@forkcheck/runner-win32-x64": "0.2.1"
+    "@forkcheck/runner-darwin-arm64": "0.2.2",
+    "@forkcheck/runner-darwin-x64": "0.2.2",
+    "@forkcheck/runner-linux-arm64": "0.2.2",
+    "@forkcheck/runner-linux-x64": "0.2.2",
+    "@forkcheck/runner-win32-x64": "0.2.2"
   },
   "engines": {
     "bun": ">=1.4",
