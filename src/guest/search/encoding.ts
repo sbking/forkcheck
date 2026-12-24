@@ -1,42 +1,115 @@
-/** Encodes a guest value as a deterministic, type-tagged JSON tree (see `EncodedTree` on the host). */
-export function encodeValue(value: unknown, seen: Set<unknown> = new Set(), invalid?: (message: string) => never): Array<unknown> {
+/** Shared primitive tags. In particular, JSON numbers alone lose -0, NaN and infinities. */
+function primitive(value: unknown): Array<unknown> | null {
   if (value === null) return ["null"]
   if (value === undefined) return ["undefined"]
   const kind = typeof value
   if (kind === "string" || kind === "boolean") return [kind, value]
   if (kind === "number") return ["number", Object.is(value, -0) ? "-0" : String(value)]
   if (kind === "bigint") return ["bigint", String(value)]
-  if (invalid && (kind !== "object" || seen.has(value))) return invalid("State keys must be acyclic data")
-  if (kind !== "object") return ["opaque", kind]
+  return null
+}
+
+// Object options can alias something outside the list. Never invoke an accessor or
+// guess that two equal-looking objects will make the same choice available.
+export function optionDomain(options: readonly unknown[]): Array<unknown> | null {
+  const domain = []
+  for (let i = 0; i < options.length; i++) {
+    const item = Object.getOwnPropertyDescriptor(options, i)
+    if (!item || !Object.hasOwn(item, "value")) return null
+    const tag = primitive(item.value)
+    if (tag === null) return null
+    domain.push(tag)
+  }
+  return domain
+}
+
+/**
+ * Keys describe a graph, unlike the deliberately lossy trace tree below. Assign
+ * ids in traversal order, never by VM address. Negative ids mark active ancestors.
+ * Array length and holes follow from the same descriptors as named properties.
+ */
+export function encodeKey(root: unknown, invalid: (message: string) => never): Array<unknown> {
+  const ids = new Map<object, number>()
+  const encode = (value: unknown): Array<unknown> => {
+    const tag = primitive(value)
+    if (tag !== null) return tag
+    if (typeof value !== "object" || value === null) return invalid("State keys must be acyclic data without functions or symbols")
+    const previous = ids.get(value)
+    if (previous !== undefined) return previous < 0 ? invalid("State keys must be acyclic data") : ["ref", previous]
+    const id = ids.size + 1
+    ids.set(value, -id)
+
+    const proto: unknown = Object.getPrototypeOf(value)
+    let kind: string
+    let contents: unknown = null
+    if (Array.isArray(value)) {
+      if (proto !== Array.prototype) return invalid("Use plain arrays for state keys")
+      kind = "array"
+    } else if (proto === null) kind = "dictionary"
+    else if (proto === Object.prototype) kind = "object"
+    else if (proto === Map.prototype) {
+      kind = "map"
+      contents = Array.from(Map.prototype.entries.call(value), ([k, v]) => [encode(k), encode(v)])
+    } else if (proto === Set.prototype) {
+      kind = "set"
+      contents = Array.from(Set.prototype.values.call(value), encode)
+    } else return invalid("Use plain data for state keys")
+
+    const fields: Array<unknown> = []
+    const field = (key: string | symbol) => {
+      const d = Object.getOwnPropertyDescriptor(value, key)
+      if (!d || !Object.hasOwn(d, "value")) return invalid("State keys must be acyclic data without accessors")
+      fields.push([typeof key === "string" ? key : ["symbol", String(key)], d.enumerable, d.writable, d.configurable, encode(d.value)])
+    }
+    for (const key of Object.getOwnPropertyNames(value)) field(key)
+    for (const key of Object.getOwnPropertySymbols(value)) {
+      // Only well-known symbols have a stable identity across branches.
+      if (key !== Symbol.iterator && key !== Symbol.asyncIterator && key !== Symbol.toStringTag && key !== Symbol.toPrimitive) {
+        return invalid("State keys cannot contain unique symbol properties")
+      }
+      field(key)
+    }
+    ids.set(value, id)
+    return [kind, Object.isExtensible(value), fields, contents]
+  }
+  try {
+    return encode(root)
+  } catch {
+    // For example Object.create(Map.prototype) has no Map entries to read.
+    return invalid("Could not encode state key. Use plain acyclic data.")
+  }
+}
+
+/** Encode trace data without reading accessors, including a custom constructor or iterator. */
+function encodeValue(value: unknown, seen: Set<unknown> = new Set()): Array<unknown> {
+  const tag = primitive(value)
+  if (tag !== null) return tag
+  if (typeof value !== "object" || value === null) return ["opaque", typeof value]
   if (seen.has(value)) return ["opaque", "cycle"]
 
   seen.add(value)
-  const encodeChild = (item: unknown) => encodeValue(item, seen, invalid)
+  const encodeChild = (item: unknown) => encodeValue(item, seen)
+  const field = (key: string | number) => {
+    const d = Object.getOwnPropertyDescriptor(value, key)
+    if (!d) return ["hole"]
+    return Object.hasOwn(d, "value") ? encodeChild(d.value) : ["opaque", "accessor"]
+  }
   let encoded: Array<unknown>
+  const proto: unknown = Object.getPrototypeOf(value)
   if (Array.isArray(value)) {
     const entries: Array<unknown> = []
-    for (let i = 0; i < value.length; i++) {
-      entries.push(Object.hasOwn(value, i) ? encodeChild(value[i]) : ["hole"])
-    }
+    for (let i = 0; i < value.length; i++) entries.push(field(i))
     encoded = ["array", entries]
-  } else if (value instanceof Map) {
-    encoded = ["map", Array.from(value.entries(), ([k, v]) => [encodeChild(k), encodeChild(v)])]
-  } else if (value instanceof Set) {
-    encoded = ["set", Array.from(value.values(), encodeChild)]
+  } else if (proto === Map.prototype) {
+    encoded = ["map", Array.from(Map.prototype.entries.call(value), ([k, v]) => [encodeChild(k), encodeChild(v)])]
+  } else if (proto === Set.prototype) {
+    encoded = ["set", Array.from(Set.prototype.values.call(value), encodeChild)]
+  } else if (proto === null || proto === Object.prototype) {
+    encoded = ["object", Object.keys(value).sort().map((key) => [key, field(key)])]
   } else {
-    const record = value as Record<string, unknown> & { readonly constructor?: { readonly name?: string } }
-    const proto: unknown = Object.getPrototypeOf(record)
-    if (proto !== null && proto !== Object.prototype) {
-      if (invalid) return invalid("Use plain data for state keys")
-      encoded = ["opaque", record.constructor?.name ?? "object"]
-    } else {
-      encoded = [
-        "object",
-        Object.keys(record)
-          .sort()
-          .map((key) => [key, encodeChild(record[key])]),
-      ]
-    }
+    const ctor = Object.getOwnPropertyDescriptor(proto, "constructor")?.value
+    const name = typeof ctor === "function" ? Object.getOwnPropertyDescriptor(ctor, "name")?.value : undefined
+    encoded = ["opaque", typeof name === "string" ? name : "object"]
   }
   seen.delete(value)
   return encoded

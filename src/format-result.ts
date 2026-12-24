@@ -93,7 +93,9 @@ const traceEventLines = (event: TraceEvent, stepNumber: number): string[] => {
 }
 
 const counterexampleLines = (failure: Counterexample, replayCommand?: (decisions: string) => string): string[] => {
-  const lines = [`assertion failed: ${failure.message}`]
+  const location = failure.modelLocation
+  const at = location ? ` at ${location.file ?? "model.ts"}:${location.line}:${location.column + 1}` : ""
+  const lines = [failure.exception ? failure.message + at : `assertion failed: ${failure.message}`]
   let stepNumber = 0
 
   for (const event of failure.trace) {
@@ -140,11 +142,33 @@ export const formatResult = (result: CheckResult, replayCommand?: (decisions: st
   }
   const bound = Array.from(remedies, ([flag, limits]) => `Bound reached: ${limits.join(", ")} (raise with ${flag})`)
   if (result.truncated && bound.length === 0) bound.push(`Bound reached: ${result.reasons.join(", ")}`)
-  if (result.reasons.includes("maxDepth") && metrics.statesVisited === 0)
+  if (
+    result.reasons.includes("maxDepth") &&
+    metrics.statesVisited === 0 &&
+    !metrics.unknownSiteSkips &&
+    !metrics.unsafeStateSkips
+  )
     bound.push("For cycles, use check.stateKey(() => state) with every value that affects future behavior.")
   if (result.deterministicFifoRegions) {
     bound.push(
       "FIFO ran 1 schedule per region with competing microtasks. Model arrivals with check.io or stress job order with --microtask-order adversarial."
+    )
+  }
+  if (metrics.unknownSiteSkips) {
+    bound.push(
+      `Skipped ${metrics.unknownSiteSkips} stateKey ${metrics.unknownSiteSkips === 1 ? "visit" : "visits"} because a source position was unknown. Call methods directly on the model parameter.`
+    )
+  }
+  if (metrics.unsafeStateSkips) {
+    bound.push(
+      `Skipped ${metrics.unsafeStateSkips} stateKey ${metrics.unsafeStateSkips === 1 ? "visit" : "visits"} where the key could miss pending work or opaque data.`
+    )
+  }
+  if (result.treeOverflow) bound.push(`Recorded tree incomplete. Reached maxTreeNodes=${result.tree?.length}.`)
+  for (const warning of result.warnings ?? []) {
+    const at = warning.location
+    bound.push(
+      `Warning${at ? ` at ${at.file ?? "model.ts"}:${at.line}:${at.column + 1}` : ""}: ${warning.message.split("\n    at ")[0]}`
     )
   }
   const failures = result.counterexamples.flatMap((failure) => counterexampleLines(failure, replayCommand))

@@ -1,7 +1,7 @@
 import type { FxGlobal } from "forkscript/effect"
 
 import { defineSearchEffect } from "./effects.ts"
-import { discardBranch, runModel, type SearchGuard, withSearchGuard } from "./kernel.ts"
+import { discardBranch, runModel, type SearchGuard, sliceBounds, withSearchGuard } from "./kernel.ts"
 import type { InspectConfig, Session } from "./types.ts"
 
 declare const Fx: FxGlobal
@@ -16,6 +16,7 @@ export function inspectPath(config: InspectConfig, loadModel: () => unknown) {
 
 function runInspectPath(config: InspectConfig, loadModel: () => unknown, guard: SearchGuard) {
   const Search = defineSearchEffect()
+  const { bounds, asyncTruncated } = sliceBounds()
   const result = Fx.shared<string | null>(null)
 
   Fx.use(
@@ -47,6 +48,7 @@ function runInspectPath(config: InspectConfig, loadModel: () => unknown, guard: 
 
     runModel(Search, loadModel, guard, {
       maxBranches: config.maxBranches,
+      asyncTruncated,
       microtaskOrder: config.microtaskOrder,
       observe: true,
       fork: (request, session) => {
@@ -69,6 +71,7 @@ function runInspectPath(config: InspectConfig, loadModel: () => unknown, guard: 
           prefixBefore: session.branchPath.slice(),
           prefixAfter: [...session.branchPath, chosen],
           options: request.describe(),
+          ...(request.maxAsyncBranches === undefined ? {} : { maxAsyncBranches: request.maxAsyncBranches }),
           stepsBefore: session.stepBuffer,
           ...(snapshotBefore === undefined ? {} : { snapshotBefore }),
           traceIndex: session.trace.length,
@@ -83,5 +86,5 @@ function runInspectPath(config: InspectConfig, loadModel: () => unknown, guard: 
   })
 
   if (result.value === null) return guard.fatal("inspectPath finished without an outcome")
-  return JSON.parse(result.value)
+  return { data: JSON.parse(result.value), bounds: bounds.value }
 }

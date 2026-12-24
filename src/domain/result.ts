@@ -1,10 +1,12 @@
 import { Array as Arr, Effect, Option, Schema, SchemaParser, SchemaTransformation } from "effect"
 
+import { VmDiagnostic } from "../runtime/vm-result.ts"
 import { ActorName, BranchPath } from "./model.ts"
 import {
   Counterexample,
   ExpansionNode,
   GuestCounterexample,
+  GuestSpineData,
   GuestTreeNode,
   PrefixStats,
   SpineData,
@@ -31,6 +33,8 @@ const Bounds = Schema.Array(
 const searchCounters = {
   dedupPruned: VmCounterDefaultingToZero,
   statesVisited: VmCounterDefaultingToZero,
+  unknownSiteSkips: Schema.optionalKey(Schema.Natural),
+  unsafeStateSkips: Schema.optionalKey(Schema.Natural),
   branches: Schema.Int,
   completed: Schema.Int,
   assumptionsPruned: Schema.Int,
@@ -217,6 +221,8 @@ export const GuestExploreReport = Schema.Struct({
   stats: StatNodes,
   statFailPaths: Schema.Record(Schema.String, BranchPath),
   statOverflow: Schema.Boolean,
+  treeOverflow: Schema.optionalKey(Schema.Boolean),
+  warnings: Schema.optionalKey(Schema.Array(VmDiagnostic)),
   tree: Schema.NullOr(Schema.Array(GuestTreeNode)),
 }).check(Schema.makeFilter(statFailPathsProblem))
 
@@ -237,16 +243,27 @@ export const CheckResult = Schema.Struct({
   firstPassBranchPath: Schema.NullOr(BranchPath),
   prefixStats: PrefixStats,
   statOverflow: Schema.Boolean,
+  treeOverflow: Schema.optionalKey(Schema.Boolean),
+  warnings: Schema.optionalKey(Schema.Array(VmDiagnostic)),
   tree: Schema.optionalKey(Schema.Array(TreeNode)),
 })
 
 export type CheckResult = typeof CheckResult.Type
+
+const sliceDiagnostics = {
+  warnings: Schema.optionalKey(Schema.Array(VmDiagnostic)),
+  bounds: Schema.optionalKey(Bounds),
+}
+
+export const GuestInspection = Schema.Struct({ data: GuestSpineData, ...sliceDiagnostics })
+export const GuestExpansion = Schema.Struct({ nodes: Schema.Array(ExpansionNode), ...sliceDiagnostics })
 
 // oxlint-disable-next-line eslint/no-redeclare -- an Effect schema and the type it decodes to share one public name
 export const PathInspection = Schema.Struct({
   branchPath: BranchPath,
   data: SpineData,
   elapsedMs: Schema.Finite,
+  ...sliceDiagnostics,
 })
 
 export type PathInspection = typeof PathInspection.Type
@@ -256,6 +273,7 @@ export const PrefixExpansion = Schema.Struct({
   prefix: BranchPath,
   nodes: Schema.Array(ExpansionNode),
   elapsedMs: Schema.Finite,
+  ...sliceDiagnostics,
 })
 
 export type PrefixExpansion = typeof PrefixExpansion.Type
@@ -273,6 +291,7 @@ export const ProbeResult = Schema.Struct({
   firstPassBranchPath: Schema.NullOr(BranchPath),
   prefixStats: PrefixStats,
   statOverflow: Schema.Boolean,
+  warnings: Schema.optionalKey(Schema.Array(VmDiagnostic)),
   metrics: CheckMetrics,
 })
 

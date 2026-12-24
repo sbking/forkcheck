@@ -22,6 +22,14 @@ struct Options {
     seed: u64,
 }
 
+fn diagnostic(error: &forkscript::Diagnostic) -> serde_json::Value {
+    let mut value = json!({ "kind": error.kind.name(), "message": error.message_lossy() });
+    if let Some((line, column)) = error.location {
+        value["location"] = json!({ "line": line, "column": column });
+    }
+    value
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Decode directly from a contiguous buffer instead of iterating stdin byte by byte.
     let mut input = Vec::new();
@@ -45,17 +53,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .execute(request.source.as_str());
     match outcome.result {
         Ok(value) => println!(
-            "{{\"ok\":true,\"valueTruncated\":{},\"value\":{}}}",
+            "{{\"ok\":true,\"valueTruncated\":{},\"warnings\":{},\"value\":{}}}",
             outcome.value_truncated,
+            json!(outcome.warnings.iter().map(diagnostic).collect::<Vec<_>>()),
             value.to_json_string()
         ),
         Err(error) => {
-            let mut diagnostic =
-                json!({ "kind": error.kind.name(), "message": error.message_lossy() });
-            if let Some((line, column)) = error.location {
-                diagnostic["location"] = json!({ "line": line, "column": column });
-            }
-            println!("{}", json!({ "ok": false, "error": diagnostic }));
+            println!("{}", json!({ "ok": false, "error": diagnostic(&error) }));
         }
     }
     Ok(())

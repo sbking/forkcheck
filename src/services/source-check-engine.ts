@@ -9,10 +9,9 @@ import { RustRunnerError } from "../domain/errors/rust-runner-error.ts"
 import { UnknownModelError } from "../domain/errors/unknown-model-error.ts"
 import { BranchPath, CheckOptions, SliceOptions } from "../domain/model.ts"
 import type { CheckOptionsInput, ReplayOptions, SliceOptionsInput, Variant, VmKind } from "../domain/model.ts"
-import { GuestExploreReport } from "../domain/result.ts"
+import { GuestExpansion, GuestExploreReport, GuestInspection } from "../domain/result.ts"
 import type { CheckResult, CheckStatus, PathInspection, PrefixExpansion, ProbeResult } from "../domain/result.ts"
 import type { GuestTraceEvent } from "../domain/trace.ts"
-import { ExpansionNode, GuestSpineData } from "../domain/trace.ts"
 import { searchGuestSource } from "../guest/search.guest.bundle.ts"
 import type { ExpandConfig, ExploreConfig, GuestOperation, InspectConfig } from "../guest/search.guest.ts"
 import { findScenario, variantOf } from "../models/index.ts"
@@ -154,6 +153,17 @@ const toGuestError = (
     },
   })
 
+const diagnostics = (warnings: GuestExploreReport["warnings"], factory: ModelFactory) =>
+  warnings?.length
+    ? {
+        warnings: warnings.map(({ kind, message, location }) => {
+          const original =
+            location && factory.originalLocation(location.line - guestLineCount, Math.max(0, location.column - 1))
+          return { kind, message, ...(original ? { location: original } : {}) }
+        }),
+      }
+    : {}
+
 const explorationResult = (
   report: GuestExploreReport,
   counterexamples: CheckResult["counterexamples"],
@@ -172,6 +182,7 @@ const explorationResult = (
   firstPassBranchPath: report.firstPassBranchPath,
   prefixStats: buildPrefixStats(report.stats, report.statFailPaths),
   statOverflow: report.statOverflow,
+  ...(report.warnings ? { warnings: report.warnings } : {}),
 })
 
 export interface SourceChecks<Source = string> {
@@ -278,9 +289,19 @@ export const sourceCheckOperations = (
 
       const counterexamples = yield* pipe(
         report.counterexamples,
-        Effect.forEach((failure) =>
-          annotateCounterexample({ ...failure, trace: mapJobLocations(failure.trace, factory) }, "explore")
-        )
+        Effect.forEach(({ exceptionStack, ...failure }) => {
+          const annotated = annotateCounterexample(
+            { ...failure, trace: mapJobLocations(failure.trace, factory) },
+            "explore"
+          )
+          if (exceptionStack === undefined) return annotated
+          const location = exceptionStack && Option.getOrUndefined(modelLocationOf(undefined, factory, exceptionStack))
+          return Effect.map(annotated, (counterexample) => ({
+            ...counterexample,
+            exception: true as const,
+            ...(location ? { modelLocation: location } : {}),
+          }))
+        })
       )
 
       const tree =
@@ -298,7 +319,7 @@ export const sourceCheckOperations = (
               )
             )
 
-      return { report, counterexamples, tree, vm }
+      return { report: { ...report, ...diagnostics(report.warnings, factory) }, counterexamples, tree, vm }
     })
 
     const checkSource = Effect.fn("SourceCheckEngine.checkSource")(function* checkSource(
@@ -320,7 +341,9 @@ export const sourceCheckOperations = (
         actors: report.actors,
       }
 
-      return tree === undefined ? result : ({ ...result, tree } satisfies CheckResult)
+      return tree === undefined
+        ? result
+        : ({ ...result, tree, treeOverflow: report.treeOverflow ?? false } satisfies CheckResult)
     })
 
     const replay = Effect.fn("SourceCheckEngine.replay")(function* replay(
@@ -381,11 +404,13 @@ export const sourceCheckOperations = (
             branchPath: [...path],
             maxDepth: options.maxDepth,
           }
-          const { value: guest } = yield* runGuest("inspectPath", config, factory, GuestSpineData, options)
+          const { value: guest } = yield* runGuest("inspectPath", config, factory, GuestInspection, options)
 
           return {
             branchPath: path,
-            data: yield* annotateSpine({ ...guest, trace: mapJobLocations(guest.trace, factory) }),
+            ...diagnostics(guest.warnings, factory),
+            bounds: guest.bounds ?? [],
+            data: yield* annotateSpine({ ...guest.data, trace: mapJobLocations(guest.data.trace, factory) }),
           }
         })
       )
@@ -411,15 +436,14 @@ export const sourceCheckOperations = (
             maxDepth: options.maxDepth,
           }
 
-          const { value: nodes } = yield* runGuest(
-            "expandPrefix",
-            config,
-            factory,
-            Schema.Array(ExpansionNode),
-            options
-          )
+          const { value: guest } = yield* runGuest("expandPrefix", config, factory, GuestExpansion, options)
 
-          return { prefix: path, nodes }
+          return {
+            prefix: path,
+            nodes: guest.nodes,
+            bounds: guest.bounds ?? [],
+            ...diagnostics(guest.warnings, factory),
+          }
         })
       )
 

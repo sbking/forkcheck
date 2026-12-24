@@ -18,8 +18,8 @@ export interface ExploreAsyncOptions {
 export interface CheckAPI {
   /**
    * Spawn a concurrent actor fiber. Each actor runs with its own live call
-   * stack and local variables; ForkScript explores every interleaving at
-   * `check.yield()` and `check.waitUntil(...)` points.
+   * stack and local variables. Actors can switch at `check.yield()` and when
+   * a `check.waitUntil(...)` condition is false.
    *
    * Pass `{ daemon: true }` for an actor that may legitimately be left waiting
    * when the system goes quiet, such as a queue consumer blocked in
@@ -65,7 +65,8 @@ export interface CheckAPI {
   locals(vars: Record<string, unknown>): void
 
   /**
-   * Suspend the current actor until `condition()` returns true. An actor still
+   * Continue immediately if `condition()` is true. Otherwise suspend the actor
+   * until the condition holds. Use `yield()` for an unconditional pause. An actor still
    * blocked here when no actor can run is idle (a daemon) or deadlocked (any
    * other actor); see `join()`.
    */
@@ -121,12 +122,17 @@ export interface CheckAPI {
 
   /**
    * Memoize a pure state projection at choices, steps, scheduler turns and completion.
-   * Include all data affecting future behavior, including hidden locals and loop counters.
-   * Register the reader once. Use dedup(key) for explicit checkpoints.
+   * Include all data affecting future behavior, including hidden locals, live
+   * operands and loop counters. Use acyclic plain data. Keys preserve property
+   * order and shared references within the projection. Register the reader once.
+   * Use dedup(key) for explicit checkpoints.
    */
   stateKey(read: () => unknown): void
 
-  /** Expand this key once. A repeated key ends the current branch without a failure. */
+  /**
+   * Supply the entire key, including the actor and position in its work.
+   * A repeat can end the current branch without checking the rest of it.
+   */
   dedup(key: unknown): void
 
   /**

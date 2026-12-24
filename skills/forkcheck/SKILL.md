@@ -22,9 +22,10 @@ Choose `--strategy hybrid|dfs|bfs`. The default `hybrid` searches shallow layers
 ## CheckAPI
 
 - `check.spawn(name, body, { daemon: true })` creates a synchronous actor. Omit the options for ordinary actors. Only use a daemon for a consumer that can legitimately remain blocked.
-- `check.yield(event?, detail?)` suspends the current actor. A plain object captures locals. `check.waitUntil(predicate)` blocks an actor until the predicate holds. `check.join()` runs actors before a final assertion. An ordinary actor still blocked at quiescence fails with a deadlock.
+- `check.yield(event?, detail?)` suspends the current actor. A plain object captures locals. `check.waitUntil(predicate)` pauses only while the predicate is false. If it already holds, the actor continues immediately. Use `yield()` to give another actor a turn. `check.join()` runs actors before a final assertion. An ordinary actor still blocked at quiescence fails with a deadlock.
 - `check.choose(label, options)` forks over a nonempty list. `check.maybe(label)` tries false and true. `check.assume(condition)` discards impossible branches.
-- `check.stateKey(() => [phase, count])` merges equivalent states at choices, steps, actor turns, and completion. Include every value that can affect future behavior, especially hidden locals and loop positions. An incomplete key can hide bugs. Check a known failing case first. Register the reader once. Use `check.dedup(key)` for manual checkpoints. Replay skips pruning by key.
+- `check.stateKey(() => [phase, count])` merges equivalent states at choices, steps, actor turns, and completion. Include every value that can affect future behavior, especially hidden locals and loop positions. An incomplete key can hide bugs. Check a known failing case first. Register the reader once. Keep consumed operands in the projection until the expression finishes. Property order and shared references within a key matter. Use acyclic data without getters. Check `metrics.unknownSiteSkips` for calls whose source positions were unavailable and `metrics.unsafeStateSkips` for skipped visits such as those in cleanup. Replay skips pruning by key.
+- `check.dedup(key)` uses only your key. Include the actor, its position and every other detail needed to distinguish different futures.
 - `check.watch(() => ({ ... }))` snapshots shared state at steps and failures. `check.step(event)` records an event without yielding. `check.locals({ ... })` records actor-local values.
 - `check.assert(condition, message)` fails the current branch. `check.exploreAsync(asyncWork, verdict, { maxBranches, microtaskOrder })` explores Promise schedules. The verdict receives the returned value and schedule and returns `null` for success or a failure message.
 
@@ -76,6 +77,8 @@ export default function model(check: CheckAPI) {
 }
 ```
 
+Look for `warnings` even when a check passes. An unhandled background rejection can leave the verdict unchanged. Await work whose failure matters. Uncaught exceptions after a choice or schedule decision include replay decisions.
+
 The callback runs at arrival. A throw rejects the Promise. If a catch block starts another `check.io`, the retry becomes eligible on that path. Test an atomic increment at the write and confirm the store supports it.
 
 FIFO drains ready microtasks before choosing the next pending arrival. Already settled promises alone give one schedule. Read the arrival labels in the trace. Use `--microtask-order adversarial` for the older stress search, which can reorder ready jobs in ways JavaScript cannot. A per-call `microtaskOrder` overrides the flag. Confirm failures with realistic FIFO arrivals.
@@ -100,5 +103,7 @@ This graph has three reachable states and no terminal state. A `PASS` with `comp
 ## Scope
 
 The deterministic, confined VM runs pure JS and erasable TypeScript. File checks support static relative `.ts` and `.js` imports and directory indexes. Source strings and browser workers have no file resolver. Ordinary enums and simple private instance fields are supported. Use plain objects for namespaces. There is no host I/O or external npm runtime loading. Promise exploration covers the modeled microtasks. Represent timers, network arrivals, and process failures explicitly.
+
+Objects cannot contain circular references, including two objects pointing to each other. Use IDs for back references.
 
 Search is bounded. A pass applies to the modeled actors, choices, scheduling points, and assumptions. It cannot prove unbounded liveness, fairness, or correctness of omitted production behavior.

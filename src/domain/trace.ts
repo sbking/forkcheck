@@ -162,8 +162,9 @@ export const SpineStep = hostTrace.Step
 
 export type SpineStep = typeof SpineStep.Type
 
-const counterexample = <E extends Schema.Top>(event: E) =>
+const counterexample = <E extends Schema.Top, F extends Schema.Struct.Fields>(event: E, extra: F) =>
   Schema.Struct({
+    ...extra,
     message: Schema.String,
     depth: Schema.Int,
     decisions: BranchPath,
@@ -173,12 +174,17 @@ const counterexample = <E extends Schema.Top>(event: E) =>
   })
 
 // oxlint-disable-next-line eslint/no-redeclare -- an Effect schema and the type it decodes to share one public name
-export const GuestCounterexample = counterexample(GuestTraceEvent)
+export const GuestCounterexample = counterexample(GuestTraceEvent, {
+  exceptionStack: Schema.optionalKey(Schema.String),
+})
 
 export type GuestCounterexample = typeof GuestCounterexample.Type
 
 // oxlint-disable-next-line eslint/no-redeclare -- an Effect schema and the type it decodes to share one public name
-export const Counterexample = counterexample(TraceEvent)
+export const Counterexample = counterexample(TraceEvent, {
+  exception: Schema.optionalKey(Schema.Literal(true)),
+  modelLocation: Schema.optionalKey(SourceLocation),
+})
 
 export type Counterexample = typeof Counterexample.Type
 
@@ -250,6 +256,7 @@ const spineFork = <St extends Schema.Top, Sn extends Schema.Top>(step: St, snaps
     prefixBefore: BranchPath,
     prefixAfter: BranchPath,
     options: Schema.Array(ForkOption),
+    maxAsyncBranches: Schema.optionalKey(Schema.Natural),
     stepsBefore: Schema.Array(step),
     snapshotBefore: Schema.optionalKey(snapshot),
     traceIndex: Schema.Int,
@@ -319,6 +326,7 @@ export const ExpansionNode = Schema.Struct({
   isFalse: Schema.Boolean,
   message: Schema.String,
   childrenCount: Schema.Int,
+  maxAsyncBranches: Schema.optionalKey(Schema.Natural),
   expanded: Schema.Boolean,
 })
 

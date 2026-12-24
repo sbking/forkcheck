@@ -16,6 +16,7 @@ export const VmResult = Schema.Union([
   Schema.Struct({
     ok: Schema.Literal(true),
     value: Schema.Unknown,
+    warnings: Schema.optionalKey(Schema.Array(VmDiagnostic)),
     valueTruncated: Schema.optionalKey(Schema.Boolean),
   }),
   Schema.Struct({
@@ -35,9 +36,16 @@ export const settleVmResult = (result: VmResult): Effect.Effect<unknown, VmError
       : Effect.fail(new VmExecutionError(result.error))
   }
 
-  return result.valueTruncated === true
-    ? Effect.fail(
-        new VmBudgetExceededError({ budget: "output", message: "The guest result exceeded the VM output budget" })
-      )
-    : Effect.succeed(result.value)
+  if (result.valueTruncated === true) {
+    return Effect.fail(
+      new VmBudgetExceededError({ budget: "output", message: "The guest result exceeded the VM output budget" })
+    )
+  }
+
+  // Warnings belong to the whole VM run, outside the guest's rewindable worlds.
+  return Effect.succeed(
+    result.warnings?.length && typeof result.value === "object" && result.value !== null && !Array.isArray(result.value)
+      ? { ...result.value, warnings: result.warnings }
+      : result.value
+  )
 }

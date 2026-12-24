@@ -1,7 +1,7 @@
 import type { Continuation, FxGlobal } from "forkscript/effect"
 
 import { defineSearchEffect } from "./effects.ts"
-import { discardBranch, runModel, type SearchGuard, withSearchGuard } from "./kernel.ts"
+import { discardBranch, runModel, type SearchGuard, sliceBounds, withSearchGuard } from "./kernel.ts"
 import type { ExpandConfig, Session } from "./types.ts"
 
 declare const Fx: FxGlobal
@@ -17,6 +17,7 @@ export function expandPrefix(config: ExpandConfig, loadModel: () => unknown) {
 
 function runExpandPrefix(config: ExpandConfig, loadModel: () => unknown, guard: SearchGuard) {
   const Search = defineSearchEffect()
+  const { bounds, asyncTruncated } = sliceBounds()
   const prefix = config.prefix
   const order = Fx.shared<Array<string>>([])
   const nodes = Fx.shared<Record<string, string>>({})
@@ -71,13 +72,16 @@ function runExpandPrefix(config: ExpandConfig, loadModel: () => unknown, guard: 
   ).run(() => {
     runModel(Search, loadModel, guard, {
       maxBranches: config.maxBranches,
+      asyncTruncated,
       microtaskOrder: config.microtaskOrder,
       observe: false,
       fork: (request, session) => {
         const branchPath = session.branchPath
         const depth = branchPath.length
+        const cutoff = request.maxAsyncBranches === undefined ? {} : { maxAsyncBranches: request.maxAsyncBranches }
         if (depth >= config.maxDepth) {
           upsert(branchPath, {
+            ...cutoff,
             kind: "truncated",
             prompt: request.prompt,
             childrenCount: request.optionCount,
@@ -86,7 +90,7 @@ function runExpandPrefix(config: ExpandConfig, loadModel: () => unknown, guard: 
           return null
         }
         if (depth >= prefix.length) {
-          upsert(branchPath, { kind: request.kind, prompt: request.prompt, childrenCount: request.optionCount })
+          upsert(branchPath, { ...cutoff, kind: request.kind, prompt: request.prompt, childrenCount: request.optionCount })
           if (depth > prefix.length && order.value.length >= config.maxNodes) return null
           upsert(branchPath, { expanded: true })
           for (const option of request.describe()) {
@@ -123,5 +127,5 @@ function runExpandPrefix(config: ExpandConfig, loadModel: () => unknown, guard: 
     }
   }
 
-  return order.value.map((key) => JSON.parse(nodes.value[key] ?? "null"))
+  return { nodes: order.value.map((key) => JSON.parse(nodes.value[key] ?? "null")), bounds: bounds.value }
 }

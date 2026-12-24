@@ -40,6 +40,8 @@ function runExplore(config: ExploreConfig, loadModel: () => unknown, guard: Sear
     assumptionsPruned: 0,
     dedupPruned: 0,
     statesVisited: 0,
+    unknownSiteSkips: 0,
+    unsafeStateSkips: 0,
     scheduleForks: 0,
     choiceForks: 0,
     maxDepthReached: 0,
@@ -62,6 +64,7 @@ function runExplore(config: ExploreConfig, loadModel: () => unknown, guard: Sear
   const stats = Fx.shared<Array<number>>([-1, -1, 0, 0, 0, 0])
   const statChildren = Fx.shared<Record<string, number>>({})
   const statFailPaths = Fx.shared<Record<string, string>>({})
+  const treeOverflow = Fx.shared(false)
   const statOverflow = Fx.shared(false)
   const queue = Fx.shared<Array<QueuedBranch | null>>([])
 
@@ -90,7 +93,11 @@ function runExplore(config: ExploreConfig, loadModel: () => unknown, guard: Sear
     message?: string
     trace?: Array<TraceEvent>
   }): number => {
-    if (!config.recordTree || tree.value.length >= config.maxTreeNodes) return -1
+    if (!config.recordTree) return -1
+    if (tree.value.length >= config.maxTreeNodes) {
+      treeOverflow.value = true
+      return -1
+    }
     const id = tree.value.length
     tree.value.push(JSON.stringify({ id, ...node }))
     return id
@@ -216,6 +223,10 @@ function runExplore(config: ExploreConfig, loadModel: () => unknown, guard: Sear
       microtaskOrder: config.microtaskOrder,
       ...(replay === null
         ? {
+            skipped: (unknownSite: boolean) => {
+              if (unknownSite) metrics.value.unknownSiteSkips++
+              else metrics.value.unsafeStateSkips++
+            },
             visit: (key: string, session: Session) => {
               const depth = session.branchPath.length
               if (depth < prefix.length) return false
@@ -323,7 +334,7 @@ function runExplore(config: ExploreConfig, loadModel: () => unknown, guard: Sear
           overridden ? "exploreAsync(fn, verdict, { maxBranches })" : "--max-branches",
         )
       },
-      fail: (message, session) => {
+      fail: (message, session, exceptionStack) => {
         validateTerminal(session, true)
         const branchPath = session.branchPath.slice()
         countOutcome(recordedId, STAT_FAIL, branchPath)
@@ -333,6 +344,7 @@ function runExplore(config: ExploreConfig, loadModel: () => unknown, guard: Sear
           failures.value.push(
             JSON.stringify({
               message,
+              ...(exceptionStack === undefined ? {} : { exceptionStack }),
               depth: branchPath.length,
               decisions: session.decisions.slice(),
               branchPath,
@@ -344,7 +356,7 @@ function runExplore(config: ExploreConfig, loadModel: () => unknown, guard: Sear
         addTreeNode({
           parentId: nodeId,
           kind: "fail",
-          edgeLabel: "assert failed",
+          edgeLabel: exceptionStack === undefined ? "assert failed" : "uncaught exception",
           label: message,
           depth: session.branchPath.length,
           decisions: session.decisions.slice(),
@@ -435,6 +447,7 @@ function runExplore(config: ExploreConfig, loadModel: () => unknown, guard: Sear
     stats: stats.value,
     statFailPaths: failPaths,
     statOverflow: statOverflow.value,
+    treeOverflow: treeOverflow.value,
     tree: config.recordTree ? tree.value.map((json) => JSON.parse(json)) : null,
   }
 }

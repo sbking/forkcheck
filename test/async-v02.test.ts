@@ -1,6 +1,9 @@
+import { Effect } from "effect"
 import { assert, describe, expect, it } from "vitest"
 
 import { checkSource, findScenario, formatResult, replay } from "../src/index.ts"
+import { ForkCheckNodeLayer } from "../src/node.ts"
+import { ForkCheckEngine } from "../src/services/fork-check-engine.ts"
 
 const vms = process.env.FORKCHECK_REQUIRE_RUST === "1" ? (["ts", "rust"] as const) : (["ts"] as const)
 const gate = `function gate() {
@@ -80,6 +83,61 @@ const replaySource = `export default function model(c) {
 }`
 
 for (const vm of vms) {
+  it(`records async data without running getters on ${vm}`, async () => {
+    const source = `export default c => {
+      c.exploreAsync(async () => {
+        const pending = ["overdue"]
+        return [{get next() { return pending.shift() }}]
+      }, inbox => inbox[0].next === undefined ? null : "undelivered")
+    }`
+    const run = await checkSource(source, { vm })
+    const [failure] = run.counterexamples
+    expect(failure?.message).toBe("undelivered")
+    const event = failure?.trace.find((e) => e.kind === "async")
+    expect(event?.value).toContain("<accessor>")
+    expect((await replay(source, [0, 0], { vm })).counterexamples).toEqual(run.counterexamples)
+  })
+
+  it(`passes unhandled rejection warnings through on ${vm}`, async () => {
+    const source = `export default c => {
+      c.exploreAsync(async () => {
+        c.io("save", () => { throw Error("offline") })
+        return 1
+      }, () => null)
+    }`
+    const run = await checkSource(source, { vm })
+    assert.equal(run.status, "PASS")
+    expect(run.warnings?.[0]?.message).toMatch(/Unhandled rejection.*offline/)
+    expect(formatResult(run)).toMatch(/Warning.*offline/)
+    const handled = source.replace('throw Error("offline") })', 'throw Error("offline") }).catch(() => {})')
+    expect((await checkSource(handled, { vm })).warnings).toBeUndefined()
+  })
+
+  it(`marks a partial async fork and preserves the selected leaf on ${vm}`, async () => {
+    const source = `export default c => {
+      c.exploreAsync(async () => Promise.race([c.io("a", () => 0),c.io("b", () => 1)]),
+        n => n ? "late" : null, {maxBranches:1})
+    }`
+    const [expansion, inspection, full, child] = await Effect.runPromise(
+      Effect.gen(function* () {
+        const engine = yield* ForkCheckEngine
+        return [
+          yield* engine.expandPrefix(source, [], { vm }),
+          yield* engine.inspectPath(source, [0], { vm }),
+          yield* engine.expandPrefix(source.replace("maxBranches:1", "maxBranches:2"), [], { vm }),
+          yield* engine.expandPrefix(source, [0], { vm }),
+        ] as const
+      }).pipe(Effect.provide(ForkCheckNodeLayer))
+    )
+    expect(expansion.nodes).toMatchObject([{ kind: "async", maxAsyncBranches: 1, childrenCount: 1 }, { kind: "pass" }])
+    expect(inspection.data.spine[0]).toMatchObject({ kind: "async", maxAsyncBranches: 1 })
+    expect(inspection.data.terminal.kind).toBe("pass")
+    expect(child.bounds).toMatchObject([{ name: "maxAsyncBranches", limit: 1 }])
+    expect(inspection.bounds).toEqual(child.bounds)
+    expect(full.nodes[0]?.maxAsyncBranches).toBeUndefined()
+    expect(full.nodes.map((n) => n.kind)).toEqual(["async", "pass", "fail"])
+  })
+
   describe(`${vm} Promise scheduling and replay`, () => {
     it("settled Promise.race is FIFO by default and an adversarial schedule can pick 2", async () => {
       const source = `export default c => {

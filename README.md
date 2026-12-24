@@ -108,7 +108,7 @@ File checks and replays resolve static relative imports such as `./bank`, `./ban
 | --- | --- |
 | `spawn(name, body, options?)` | Start a synchronous actor with its own stack. A daemon may remain blocked at quiescence. |
 | `yield(label?, detail?)` | Allow another actor to run. A plain-object detail captures locals. |
-| `waitUntil(predicate)` | Block an actor until a condition holds. Stuck ordinary actors trigger a deadlock failure. |
+| `waitUntil(predicate)` | Continue immediately if the condition holds. Otherwise block until it holds. Use `yield()` to pause unconditionally. Stuck ordinary actors trigger a deadlock failure. |
 | `join()` | Drain actors before a final assertion. Also called automatically when the model returns. |
 | `choose(label, values)`, `maybe(label)` | Explore a nonempty set of choices or both Boolean outcomes. |
 | `watch(readState)`, `step(label)`, `locals(vars)` | Record shared state changes, events, and actor-local values. A step does not yield. |
@@ -124,7 +124,9 @@ By default, `check.exploreAsync(work, verdict)` runs ready Promise jobs in enque
 
 When the queue empties, ForkCheck tries each pending `check.io` as the next arrival. It runs that callback, resolves its Promise with the return value or rejects it on a throw, and drains the resulting microtasks before choosing another arrival. For example, `await check.io("read balance", () => balance)` samples the balance **at arrival**. A retry created in a catch block competes only on paths that reached it.
 
-Allocate mutable state inside `work`. Only `check.io` is available there. Make fault choices before entering the region. Return the observed state to `verdict(value, schedule)`, which must return `null` or a failure string. The schedule records choices between arrivals and, in adversarial mode, ready jobs. Look for `taskLabels` and `jobLocations` in the async trace.
+Allocate mutable state inside `work`. Only `check.io` is available there. Make fault choices before entering the region. Return the observed state to `verdict(value, schedule)`, which must return `null` or a failure string. The schedule records choices between arrivals and, in adversarial mode, ready jobs. Look for `taskLabels` and `jobLocations` in the async trace. Getters appear as `<accessor>` so recording a result leaves the first read to the verdict.
+
+Review `warnings` even on a pass. A background Promise can reject after the work has returned successfully. ForkScript reports unhandled rejections for the run as a whole. Await the operation if its result should affect the verdict.
 
 Use `--microtask-order adversarial` to stress arbitrary ready-job permutations. These can be impossible in JavaScript. Confirm a finding under FIFO with realistic arrivals. A per-call `{ microtaskOrder: "fifo" | "adversarial" }` takes precedence over the CLI or API default.
 
@@ -140,9 +142,17 @@ The defaults allow 4,096 branches and 48 decisions per path. `--max-branches` al
 
 The two VMs count live objects differently. Large runs can hit a VM resource limit before exhausting their search budget. The diagnostic names the affected limit.
 
-For a finite graph, register a pure reader such as `check.stateKey(() => [step, ones])`. Equal keys must imply identical future behavior. Include relevant locals, inputs, and loop positions, especially when several callers use the same helper. ForkCheck adds the instrumented call site, actor suspension sites, statuses, daemon flags, captured locals and random cursor. When actors are waiting, it also tracks the queue order used to evaluate their predicates. ForkCheck skips automatic reduction at unknown call sites and inside wait predicates, projections, watchers and async verdicts. Register the reader once. Manual checkpoints use only the supplied key. Use plain acyclic data. A lossy key can hide real failures, so test a known bug before trusting the reduction. `metrics.statesVisited` counts distinct keys, and `metrics.dedupPruned` counts duplicate visits. A shorter path may reopen a state with more depth left. Replay bypasses deduplication.
+For a finite graph, register one pure reader such as `check.stateKey(() => [step, ones])`. **Equal keys must imply identical future behavior.** Include all relevant locals, inputs, loop positions and caller state. Save a consumed value like `queue.pop()` in a variable and include it until the calculation finishes. Test a known bug before trusting a reduction.
 
-A failed assertion or prune ends the branch even if a `finally` block returns. Invalid API calls and unsupported continuation captures stop the search with exit code 3 even if the model catches the error. You can still catch ordinary JavaScript exceptions and rejected I/O.
+ForkCheck adds the call site, actor suspension sites, statuses, daemon flags, captured locals, random cursor and the order in which waiting predicates run. At choices it includes the ordered list of primitive options. It skips automatic visits in cleanup, helpers with unknown callers, expressions with pending operands, and choices with object or opaque options. It also waits for predicates, projections, watchers and verdicts to finish. `metrics.unknownSiteSkips` counts visits skipped for missing source positions. Call methods directly on the model parameter to make their positions visible. `metrics.unsafeStateSkips` counts other visits skipped for incomplete control state or opaque data.
+
+For `check.dedup(key)`, supply the **whole** key. Distinguish the actor, the position in its work and all other state that affects the future. For example, a publisher about to yield and a reader about to consume can see the same queue. Give those checkpoints distinct tags even if both include every queue field.
+
+Use acyclic plain objects, arrays, Maps, Sets and primitive data. Keys preserve shared references within one projection, own property order, attributes and extensibility. Include identity comparisons explicitly if they involve objects outside the projection. Different insertion orders can multiply the number of states. If a dictionary represents only membership, `Object.keys(members).sort()` lets those orders merge. Accessors, functions, symbol values and custom prototypes are unsupported in keys.
+
+`metrics.statesVisited` counts distinct keys and `metrics.dedupPruned` counts duplicate visits. A shorter path may reopen a state with more depth left. Replay bypasses deduplication. `treeOverflow: true` means the recording hit `maxTreeNodes` even if the search finished. In `expandPrefix` and `inspectPath`, a fork with `maxAsyncBranches` lists only part of its schedules. Check `bounds` for cutoffs even before the requested prefix.
+
+A failed assertion or prune ends the branch even if a `finally` block returns. Invalid API calls and unsupported continuation captures stop the search with exit code 3 even if the model catches the error. You can still catch ordinary JavaScript exceptions and rejected I/O. After a branch decision, an uncaught exception becomes a replayable counterexample marked `exception: true`. With `--all`, other failures remain in the report. An exception before any decision remains an execution error.
 
 | Exit | Meaning |
 | --- | --- |
@@ -173,6 +183,8 @@ if (failure) await replayFile("model.ts", failure.decisions)
 ## Scope and limits
 
 ForkCheck runs pure JS and erasable TypeScript in a confined ForkScript VM. Keep the exported function synchronous. Use `exploreAsync` for real Promise scheduling and `spawn` with `yield` for explicit boundaries. Numeric and string enums work. Base class declarations can use private instance fields with literal initializers and direct field access. Use a WeakMap for more complex private state and plain objects for namespaces. There are no host I/O calls, dynamic module loading, or external npm runtime imports. Stub storage, time, and network effects with explicit state and choices. Relative modules may refer to each other through deferred reads, such as mutually recursive functions. Avoid reading cyclic exports during initialization. Source strings and browser checks have no filesystem resolver.
+
+Objects cannot refer back to themselves, including through other objects. Use IDs for back references, such as a child’s `parentId`.
 
 A pass covers only the actors, faults, and boundaries you modeled. Check that assumptions reflect the real system and that the intended paths were reached. Search is bounded and cannot establish unbounded liveness or fairness. A truncated search is inconclusive.
 

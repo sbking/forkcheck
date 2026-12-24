@@ -4,6 +4,7 @@ import { assert, describe, expect, it } from "vitest"
 import { checkSource, replay } from "../src/index.ts"
 import { ForkCheckNodeLayer } from "../src/node.ts"
 import { ForkCheckEngine } from "../src/services/fork-check-engine.ts"
+import { compareActorSchedules } from "./actor-oracle.ts"
 
 const vms = process.env.FORKCHECK_REQUIRE_RUST === "1" ? (["ts", "rust"] as const) : (["ts"] as const)
 const model = (body: string) => `export default c => { ${body} }`
@@ -48,6 +49,12 @@ const deadlock = model(`
 
 for (const vm of vms) {
   describe(`branch soundness on ${vm}`, () => {
+    it(
+      "matches ordinary JS on every generated schedule with and without reduction",
+      () => compareActorSchedules(vm),
+      20000
+    )
+
     for (const strategy of ["bfs", "dfs", "hybrid"] as const) {
       it(`${strategy} preserves parked queue order across a random predicate scan`, async () => {
         const run = await checkSource(parked, { vm, strategy })

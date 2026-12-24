@@ -62,6 +62,8 @@ export interface ForkRequest {
   readonly kind: ForkKind
   readonly prompt: string
   readonly optionCount: number
+  /** The async scheduler has more leaves than the options listed here. */
+  readonly maxAsyncBranches?: number
   /** The options' labels, built only for the operations that show them. */
   readonly describe: () => Array<ForkOption>
 }
@@ -95,6 +97,7 @@ export interface SessionHooks {
   readonly microtaskOrder?: "fifo" | "adversarial" | undefined
   readonly maxBranches: number
   readonly asyncTruncated?: (limit: number, overridden: boolean) => void
+  readonly skipped?: (unknownSite: boolean) => void
   /** True if the driver recorded a duplicate-state prune. */
   readonly visit?: (key: string, session: Session) => boolean
   /**
@@ -108,8 +111,8 @@ export interface SessionHooks {
   /** A spawned actor yielded or resumed. */
   readonly captured?: () => void
   readonly resumed?: () => void
-  /** An assertion failed; the kernel aborts the branch afterwards. */
-  readonly fail: (message: string, session: Session) => void
+  /** A failed assertion or an uncaught exception on a chosen path. */
+  readonly fail: (message: string, session: Session, exceptionStack?: string) => void
   /** `check.assume(false)`; the kernel aborts the branch afterwards. */
   readonly prune: (session: Session) => void
   /** The model ran to the end with every actor drained. */
@@ -128,6 +131,8 @@ export interface ActorFrame {
   status: FrameStatus
   /** JSON text of the `EncodedTree` of the actor's latest `locals(...)` or plain-object `yield` detail. */
   locals: string | null
+  /** Lossless key of the captured snapshot. null with non-null locals disables reduction. */
+  localKey: string | null
 }
 
 /** The model API as the kernel builds it: `CheckAPI` plus the call-site line hook the model compiler injects. */

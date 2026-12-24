@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- A model could pass when cleanup hid a pending return, throw, break or continue, or when a choice hid an earlier operand or a different list of options.
+- State keys could merge a shared object with a copy or erase differences in property order, prototypes, hidden properties and frozen data. Searches that distinguish insertion order can visit more states.
+- Recording an async result could run a getter before the verdict and hide a failure.
+- Uncaught exceptions after a decision now include a replay command and keep earlier counterexamples with `--all`.
+- Results now report unhandled Promise rejections, skipped state keys and incomplete tree recordings. Path inspection and prefix expansion show async schedule limits.
+
 ## 0.2.2 - 2026-12-23
 
 - **A model could pass when it should fail.** After an actor paused, it kept its own copy of the objects it had created, so changes by other actors through a shared reference were missed. The same fault could report a false failure or deadlock, including when an actor waited for a variable its child changes. Both VMs were affected. Re-run models where an actor creates an object or variable, shares it with another actor and then uses it after `yield` or `waitUntil`.

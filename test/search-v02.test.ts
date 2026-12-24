@@ -186,7 +186,7 @@ for (const vm of vms) {
     it("merges equivalent keys, preserves types and skips memoization during replay", async () => {
       const source = model(`
         const alternate = c.maybe("path")
-        c.dedup(alternate ? {b:2, a:1} : {a:1, b:2})
+        c.dedup(alternate ? Object.assign({a:1}, {b:2}) : {a:1, b:2})
         c.dedup("1")
         c.dedup(1)
         c.assert(!c.maybe("fail"), "failure")
@@ -197,6 +197,180 @@ for (const vm of vms) {
       assert.equal(result.counterexamples.length, 1)
       assert.equal((await replay(source, [1, 1], { vm })).status, "COUNTEREXAMPLE")
       await expect(checkSource(model("c.dedup({work: () => 1})"), { vm })).rejects.toThrow(/acyclic/)
+    })
+
+    for (const [name, body] of [
+      [
+        "an early return while parked",
+        `
+        let ready = false
+        c.stateKey(() => ready)
+        c.spawn("reader", () => {
+          try { if (!ready) return }
+          finally { c.waitUntil(() => ready); c.yield("cleanup") }
+          c.assert(false, "continued")
+        })
+        c.spawn("writer", () => { ready = true })
+      `,
+      ],
+      [
+        "a suspended join",
+        `
+        c.stateKey(() => 0)
+        c.spawn("worker", () => { c.step("inside") })
+        try { if (!c.maybe("commit")) return } finally { c.join() }
+        c.assert(false, "continued")
+      `,
+      ],
+      [
+        "a pending throw through a helper",
+        `
+        c.stateKey(() => 0)
+        const cleanup = () => c.step("inside")
+        try {
+          try { if (!c.maybe("commit")) throw "stop" } finally { cleanup() }
+        } catch { return }
+        c.assert(false, "continued")
+      `,
+      ],
+      ...["break", "continue"].map(
+        (jump) =>
+          [
+            jump,
+            `
+        c.stateKey(() => 0)
+        for (let i = 0; i < 1; i++) {
+          try { if (!c.maybe("commit")) ${jump} } finally { c.step("cleanup") }
+          c.assert(false, "continued")
+        }
+      `,
+          ] as const
+      ),
+    ] as const) {
+      it(`preserves ${name} during cleanup`, async () => {
+        const source = model(body)
+        const run = await checkSource(source, { vm })
+        expect(run.counterexamples).toMatchObject([{ message: "continued", decisions: [1] }])
+        assert.deepEqual((await replay(source, [1], { vm })).counterexamples, run.counterexamples)
+      })
+    }
+
+    for (const [name, setup, bug] of [
+      ["sharing", "const a = {}; const key = [a, bit ? a : {}]", "key[0] === key[1]"],
+      ["map and set aliases", "const a = {}; const key = new Map([[a, new Set([bit ? a : {}])]])", "key.get(a).has(a)"],
+      ["key order", "const key = bit ? {b:2,a:1} : {a:1,b:2}", 'Object.keys(key)[0] === "b"'],
+      ["array properties", "const key = []; key.closed = bit", "key.closed"],
+      ["null prototypes", "const key = bit ? {} : Object.create(null)", '"constructor" in key'],
+      ["hidden properties", 'const key = Object.defineProperty({}, "flag", {value:bit})', "key.flag"],
+      [
+        "attributes",
+        'const key = Object.defineProperty({}, "flag", {value:1,writable:bit})',
+        'Object.getOwnPropertyDescriptor(key,"flag").writable',
+      ],
+      ["frozen objects", "const key = {}; if (bit) Object.freeze(key)", "Object.isFrozen(key)"],
+      ["symbol properties", "const key = {[Symbol.toStringTag]:bit}", "key[Symbol.toStringTag]"],
+    ] as const) {
+      it(`preserves ${name} in automatic and manual keys`, async () => {
+        for (const visit of ["c.dedup(key)", 'c.stateKey(() => key); c.step("check")']) {
+          const source = model(`const bit = c.maybe("variant"); ${setup}; ${visit}; c.assert(!(${bug}), "distinct")`)
+          expect((await checkSource(source, { vm })).counterexamples).toMatchObject([
+            { message: "distinct", decisions: [1] },
+          ])
+        }
+      })
+    }
+
+    it("rejects accessors without reading them and still merges equal graphs", async () => {
+      await expect(checkSource(model("c.dedup({ get x() { return 1 } })"), { vm })).rejects.toThrow(/accessors/)
+      const result = await checkSource(model('c.maybe("side"); const a = {}; c.dedup([a,a])'), { vm })
+      assert.equal(result.metrics.dedupPruned, 1)
+    })
+
+    it("preserves hidden attributes in captured actor locals", async () => {
+      const source = model(`
+        c.stateKey(() => 0)
+        c.spawn("a", () => {
+          const a = {}
+          if (c.maybe("seal")) Object.freeze(a)
+          c.yield("stored", { a })
+          c.assert(!Object.isFrozen(a), "frozen")
+        })
+      `)
+      expect((await checkSource(source, { vm })).counterexamples).toMatchObject([{ message: "frozen" }])
+    })
+
+    for (const [name, body, path] of [
+      [
+        "a consumed operand",
+        'const q=[]; c.stateKey(() => q); q.push(c.choose("n",[0,1])); const n=q.pop()+Number(c.maybe("fee")); c.assert(n<2,"lost")',
+        [1, 1],
+      ],
+      [
+        "two inline choices",
+        'c.stateKey(() => 0); c.assert(Number(c.maybe("a"))+Number(c.maybe("b"))<2,"lost")',
+        [1, 1],
+      ],
+      [
+        "an extra option",
+        'c.stateKey(() => 0); const n=c.choose("next",c.maybe("more")?[0,1]:[0]); c.assert(n===0,"lost")',
+        [1, 1],
+      ],
+      [
+        "equal length options",
+        'c.stateKey(() => 0); const n=c.choose("next",c.maybe("more")?[1]:[0]); c.assert(n===0,"lost")',
+        [1],
+      ],
+      [
+        "an object option",
+        'const x={}; c.stateKey(() => x); const n=c.choose("next",c.maybe("more")?[x]:[{}]); c.assert(n!==x,"lost")',
+        [1],
+      ],
+    ] as const) {
+      it(`keeps ${name} at a choice`, async () => {
+        expect((await checkSource(model(body), { vm })).counterexamples).toMatchObject([
+          { message: "lost", decisions: path },
+        ])
+      })
+    }
+
+    it("reports skipped stateKey visits at unknown positions", async () => {
+      const result = await checkSource(model('c.stateKey(() => 0); const {step}=c; step("a"); step("b")'), { vm })
+      assert.equal(result.metrics.unknownSiteSkips, 2)
+      assert.include(formatResult(result), "source position was unknown")
+    })
+
+    it("marks a partial recorded tree without truncating the search", async () => {
+      const source = model('c.maybe("a")')
+      const partial = await checkSource(source, { vm, recordTree: true, maxTreeNodes: 4 })
+      assert.equal(partial.status, "PASS")
+      assert.equal(partial.truncated, false)
+      assert.equal(partial.treeOverflow, true)
+      assert.include(formatResult(partial), "maxTreeNodes=4")
+      const exact = await checkSource(source, { vm, recordTree: true, maxTreeNodes: 5 })
+      assert.equal(exact.treeOverflow, false)
+    })
+
+    it("preserves earlier failures and the schedule, location and replay of an uncaught exception", async () => {
+      const source = model(`
+        let session = null
+        c.spawn("login", () => { session = { hits: 0 } })
+        c.spawn("request", () => { session.hits++; c.assert(false, "stale") })
+      `)
+      const run = await checkSource(source, { vm, findAll: true })
+      expect(run.counterexamples).toMatchObject([
+        { message: "stale", decisions: [0] },
+        {
+          exception: true,
+          modelLocation: { line: 5 },
+          decisions: [1],
+          trace: [{ kind: "schedule", actor: "request" }],
+        },
+      ])
+      assert.include(
+        formatResult(run, (picks) => "forkcheck m.ts --replay " + picks),
+        "Replay: forkcheck m.ts --replay 1"
+      )
+      assert.deepEqual((await replay(source, [1], { vm })).counterexamples, run.counterexamples.slice(1))
     })
 
     it("reopens a state when a shorter path has more depth budget", async () => {

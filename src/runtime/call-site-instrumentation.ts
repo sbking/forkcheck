@@ -160,9 +160,47 @@ const blockNamesOf = (node: AnyNode): string[] => {
   return isLoopStatement(node) ? loopHeadNames(node) : []
 }
 
+// Only the entry and an inline actor body start with a known caller. In a
+// helper the caller may be in cleanup or may have operands on its stack.
+// Keep line numbers for tracing even where automatic reduction is unsafe.
+const canReduce = (call: CallExpression, ancestors: readonly AnyNode[], roots: ReadonlySet<FunctionNode>): boolean => {
+  let child: AnyNode = call
+  let inExpression = true
+  for (let i = ancestors.length - 1; i >= 0; i--) {
+    const node = ancestors[i]
+    if (!node) return false
+    if (isFunctionNode(node)) return roots.has(node) && child === node.body
+    if (node.type === "TryStatement" && child === node.finalizer) return false
+    if (inExpression) {
+      if (node.type.endsWith("Statement") || node.type === "VariableDeclarator") {
+        inExpression = false
+      } else if (node.type === "AssignmentExpression" && node.left.type === "Identifier") {
+        // A compound assignment keeps the old value. It is still available
+        // to the projection when the choice is the first operation on the RHS
+        // (e.g. count += c.maybe("bit") ? 1 : 0) and its arguments are inert.
+        const first = child === call || (child.type === "ConditionalExpression" && child.test === call)
+        if (node.operator !== "=" && (!first || call.arguments.some((arg) => arg.type !== "Literal"))) return false
+      } else if (node.type === "BinaryExpression") {
+        if (child !== node.left) return false
+      } else if (
+        node.type !== "UnaryExpression" &&
+        node.type !== "ConditionalExpression" &&
+        node.type !== "LogicalExpression" &&
+        node.type !== "SequenceExpression"
+      ) {
+        return false
+      }
+    }
+    child = node
+  }
+  return false
+}
+
 export const callSiteEdits = (entry: FunctionNode, receiver: string, hook: CallSiteHook): CallSiteEdit[] => {
   const methods = new Set(hook.methods)
   const edits: CallSiteEdit[] = []
+  const ancestors: AnyNode[] = [entry]
+  const roots = new Set<FunctionNode>([entry])
 
   const instrument = (call: CallExpression, receivers: ReadonlySet<string>) => {
     const { callee } = call
@@ -181,6 +219,10 @@ export const callSiteEdits = (entry: FunctionNode, receiver: string, hook: CallS
       return
     }
 
+    const body = call.arguments[1]
+    if (property.name === "spawn" && body && isFunctionNode(body)) roots.add(body)
+    // -3 is reserved by the kernel for an incomplete control position.
+    const site = hook.includeSite && !canReduce(call, ancestors, roots) ? -3 : property.start
     const line = property.loc?.start.line
     const end = object.loc?.end
 
@@ -188,7 +230,7 @@ export const callSiteEdits = (entry: FunctionNode, receiver: string, hook: CallS
       edits.push({
         start: object.end,
         end: object.end,
-        text: `.${hook.hook}(${line}${hook.includeSite ? `,${property.start}` : ""})`,
+        text: `.${hook.hook}(${line}${hook.includeSite ? `,${site}` : ""})`,
         line: end.line,
         column: end.column,
       })
@@ -214,9 +256,15 @@ export const callSiteEdits = (entry: FunctionNode, receiver: string, hook: CallS
   }
 
   const visit = (node: AnyNode, outer: Set<string>): void => {
+    if (node.type === "CallExpression") instrument(node, outer)
+    ancestors.push(node)
+    visitChildren(node, outer)
+    ancestors.pop()
+  }
+
+  const visitChildren = (node: AnyNode, outer: Set<string>): void => {
     if (isFunctionNode(node)) return visitFunction(node, outer)
     if (node.type === "SwitchStatement") return visitSwitch(node, outer)
-    if (node.type === "CallExpression") instrument(node, outer)
 
     // A const alias is stable. Mutable bindings could be reassigned to unrelated objects.
     if (node.type === "VariableDeclaration" && node.kind === "const") {

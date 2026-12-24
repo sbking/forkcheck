@@ -3,7 +3,8 @@ import type { FxGlobal } from "forkscript/effect"
 import type { ExploreAsyncOptions, SpawnOptions } from "../CheckAPI.ts"
 import { defineActorEffect } from "./effects.ts"
 import {
-  encodeValue,
+  encodeKey,
+  optionDomain,
   isPlainObject,
   isThenable,
   prettyOptionValue,
@@ -99,6 +100,19 @@ export function discardBranch(k: { abort(): unknown }, guard: SearchGuard): void
     // The branch is over, so nothing is left to report this to.
   }
   guard.check()
+}
+
+// A cutoff can precede the requested prefix, or fall at the depth limit
+// where no options are listed. Keep the bounds even for those hidden forks.
+export function sliceBounds() {
+  const bounds = Fx.shared<Array<{ name: string; limit: number; raiseWith: string }>>([])
+  const asyncTruncated = (limit: number, overridden: boolean) => {
+    const raiseWith = overridden ? "exploreAsync(fn, verdict, { maxBranches })" : "--max-branches"
+    if (!bounds.value.some(b => b.limit === limit && b.raiseWith === raiseWith)) {
+      bounds.value.push({ name: "maxAsyncBranches", limit, raiseWith })
+    }
+  }
+  return { bounds, asyncTruncated }
 }
 
 /**
@@ -201,7 +215,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
 
   const dedup = (key: unknown) => {
     requireOuter()
-    const data = provisional(() => encodeValue(key, new Set(), guard.fatal))
+    const data = provisional(() => encodeKey(key, guard.fatal))
     visit(JSON.stringify(["manual", data]))
   }
 
@@ -215,21 +229,38 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
   // Frames identify program counters in spawn order. While a predicate is
   // parked, the queue also determines the scan order (including random draws).
   // Without predicates every queued actor is selectable regardless of order.
-  const visitState = (kind: string, site: number, label = "") => {
-    if (callbackDepth > 0 || site === 0 || activeJoin === 0 || stateReader === null || !hooks.visit) return
-    if (frames.some(frame => frame.status !== "done" && frame.site === 0)) return
+  const visitState = (kind: string, site: number, label = "", options?: readonly unknown[]) => {
+    if (stateReader === null || !hooks.visit) return
+    // Site 0 means no source position. -3 marks an expression, a helper or
+    // a finally block where the continuation can hold unprojected data.
+    // A parked actor or a suspended join carries that restriction with it.
+    if (site === 0 || activeJoin === 0 || frames.some(frame => frame.status !== "done" && frame.site === 0)) {
+      hooks.skipped?.(true)
+      return
+    }
+    if (callbackDepth > 0) return
+    if (site === -3 || activeJoin === -3 || frames.some(frame =>
+      frame.status !== "done" && (frame.site === -3 || (frame.locals !== null && frame.localKey === null)))) {
+      hooks.skipped?.(false)
+      return
+    }
+    const domain = options ? optionDomain(options) : undefined
+    if (domain === null) {
+      hooks.skipped?.(false)
+      return
+    }
     const actors =
       frames.length === 0
         ? null
         : frames.map((frame) =>
-            frame.status === "done" ? [frame.actor, "done", frame.daemon] : [frame.actor, frame.status, frame.site, frame.locals, frame.daemon],
+            frame.status === "done" ? [frame.actor, "done", frame.daemon] : [frame.actor, frame.status, frame.site, frame.localKey, frame.daemon],
           )
     const queue = fibers.some(fiber => fiber.condition !== null)
       ? fibers.map(fiber => fiber.frame.actorId)
       : null
     const read = stateReader
-    const data = provisional(() => encodeValue(read(), new Set(), guard.fatal))
-    visit(JSON.stringify([kind, site, activeJoin, label, actors, queue, Fx.randomState(), data]))
+    const data = provisional(() => encodeKey(read(), guard.fatal))
+    visit(JSON.stringify([kind, site, activeJoin, label, domain, actors, queue, Fx.randomState(), data]))
   }
 
   const noteActor = (actor: string) => {
@@ -417,10 +448,11 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
       actorId: frames.length,
       actor,
       line: line > 0 ? line : currentFrame !== null ? currentFrame.line : 0,
-      site: site === 0 ? 0 : -site - 1,
+      site: site > 0 ? -site - 3 : site,
       daemon,
       status: "yielded",
       locals: null,
+      localKey: null,
     }
     frames.push(frame)
     fibers.push({
@@ -457,6 +489,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
           }
           frame.status = "done"
           frame.locals = null
+          frame.localKey = null
         })
       },
     })
@@ -468,12 +501,23 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
     drainFibers(line, site)
   }
 
+  const captureLocals = (frame: ActorFrame, vars: unknown, trace: string) => {
+    frame.locals = trace
+    frame.localKey = null
+    if (stateReader === null) return
+    try {
+      frame.localKey = JSON.stringify(encodeKey(vars, (message) => { throw new Error(message) }))
+    } catch {
+      // Locals are optional trace data. Don't prune on opaque snapshots.
+    }
+  }
+
   const yieldAt = (line: number, event?: string, detail?: unknown, site = line) => {
     enter(line)
     if (currentFrame === null) return guard.fatal("yield() can only be called inside a spawned actor")
     if (event !== undefined && typeof event !== "string") return guard.fatal("yield() expects a string event")
     const encoded = detail === undefined ? undefined : provisional(() => safeEncodeJson(detail))
-    if (encoded !== undefined && isPlainObject(detail)) currentFrame.locals = encoded
+    if (encoded !== undefined && isPlainObject(detail)) captureLocals(currentFrame, detail, encoded)
     currentFrame.site = site
     currentFrame.status = "yielded"
     if (event !== undefined) logStep(currentActor, event, encoded, line, true)
@@ -495,7 +539,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
     enter(line)
     if (currentFrame === null) return guard.fatal("locals() can only be called inside a spawned actor")
     if (!isPlainObject(vars)) return guard.fatal("locals(...) expects a plain object of variables")
-    currentFrame.locals = provisional(() => safeEncodeJson(vars))
+    captureLocals(currentFrame, vars, provisional(() => safeEncodeJson(vars)))
   }
 
   const stepAt = (line: number, eventOrActor: string, maybeEvent?: string, detail?: unknown, site = line) => {
@@ -513,20 +557,22 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
     if (!Array.isArray(options) || options.length === 0) {
       return guard.fatal(`choose("${label}") requires at least one option`)
     }
-    if (stateReader !== null) visitState("choice", site, label)
+    if (stateReader !== null) visitState("choice", site, label, options)
     if (options.length === 1) return provisional(() => options[0] as T)
     const index = fork({
       kind: "choice",
       prompt: label,
       optionCount: options.length,
-      describe: () => provisional(() =>
-        options.map((value, i) => ({
-          index: i,
-          label: prettyOptionValue(value),
+      describe: () => Array.from({ length: options.length }, (_, index) => {
+        const d = Object.getOwnPropertyDescriptor(options, index)
+        return {
+          index,
+          label: d && Object.hasOwn(d, "value") ? prettyOptionValue(d.value) : "<opaque>",
           actor: null,
-          isTrue: value === true,
-          isFalse: value === false,
-        }))),
+          isTrue: d?.value === true,
+          isFalse: d?.value === false,
+        }
+      }),
     })
     const chosen = provisional(() => options[index] as T)
     const value = provisional(() => safeEncodeJson(chosen))
@@ -627,7 +673,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
       const jobs = Fx.shared(outcomes.map(({ schedule, steps, randomState, rejected }) => ({
         schedule, steps, randomState, rejected,
       })))
-      return { jobs, values: immutable ? Fx.shared(values) : { value: values } }
+      return { jobs, truncated: report.truncated, values: immutable ? Fx.shared(values) : { value: values } }
     }
     const runRegion = () => {
       insideAsync = true
@@ -639,11 +685,12 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
         insideAsync = false
       }
     }
-    const { jobs, values } = runRegion()
+    const { jobs, values, truncated } = runRegion()
     const index = fork({
       kind: "async",
       prompt: "Async schedule",
       optionCount: jobs.value.length,
+      ...(truncated && !replay ? { maxAsyncBranches: maxBranches } : {}),
       describe: () =>
         jobs.value.map((outcome, i) => ({
           index: i,
@@ -821,6 +868,16 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
     // abort is unwinding. Its outcome has already been recorded exactly once.
     guard.check()
     if (terminal === "recording") return guard.fatal("Unable to record branch outcome")
-    if (terminal === null) throw error
+    if (terminal !== null) return
+    // Before the first fork there is no schedule to replay. Keep the VM's
+    // original diagnostic and location for unconditional model errors.
+    if (session.decisions.length === 0) throw error
+    terminal = "fail"
+    const stack = error instanceof Error ? Object.getOwnPropertyDescriptor(error, "stack")?.value : undefined
+    // Formatting a thrown object via String could call back into the model.
+    const message = typeof stack === "string" && stack ? stack.split("\n    at ")[0]
+      : typeof error === "object" || typeof error === "function" ? safeEncodeJson(error) : String(error)
+    guard.check()
+    hooks.fail(`Uncaught ${message}`, session, typeof stack === "string" ? stack : "")
   }
 }
