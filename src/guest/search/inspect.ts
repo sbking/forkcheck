@@ -1,7 +1,7 @@
 import type { FxGlobal } from "forkscript/effect"
 
 import { defineSearchEffect } from "./effects.ts"
-import { runModel, type SearchGuard, withSearchGuard } from "./kernel.ts"
+import { discardBranch, runModel, type SearchGuard, withSearchGuard } from "./kernel.ts"
 import type { InspectConfig, Session } from "./types.ts"
 
 declare const Fx: FxGlobal
@@ -22,7 +22,7 @@ function runInspectPath(config: InspectConfig, loadModel: () => unknown, guard: 
     Fx.handler(Search, {
       return(): void {},
       prune(k): void {
-        k.abort()
+        discardBranch(k, guard)
       },
     }),
   ).run(() => {

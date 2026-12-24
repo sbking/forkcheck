@@ -353,5 +353,9 @@ export const runForkCheck = (argv: readonly string[], version: string): void => 
     Effect.provide(ForkCheckNodeLayer)
   )
 
-  NodeRuntime.runMain(program)
+  NodeRuntime.runMain(program, {
+    // A nonzero code exits at once, which drops whatever a pipe has not taken yet. Let stdout drain first.
+    teardown: (result, onExit) =>
+      Runtime.defaultTeardown(result, (code) => process.stdout.write("", () => onExit(code))),
+  })
 }

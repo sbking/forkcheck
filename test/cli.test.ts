@@ -56,6 +56,21 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
     })
   )
 
+  it.effect("prints all of a large JSON result when it finds counterexamples", () =>
+    Effect.gen(function* printsLargeJson() {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const dir = yield* fs.makeTempDirectoryScoped()
+      const file = path.join(dir, "large.js")
+      const bits = Array.from({ length: 7 }, (_, i) => `c.maybe("b${i}")`).join(";")
+      yield* fs.writeFileString(file, `export default c => { ${bits}; c.assert(false, "x".repeat(5000)) }\n`)
+      const run = yield* runCli(["check", file, "--json", "--all", "--max-counterexamples", "200"])
+      assert.strictEqual(run.exitCode, 1, run.stderr)
+      const result = yield* Schema.decodeEffect(Schema.fromJsonString(CheckResult))(run.stdout)
+      assert.strictEqual(result.counterexamples.length, 128)
+    }).pipe(Effect.scoped)
+  )
+
   it.effect("checks model files and exits 2 when a budget truncates the search", () =>
     Effect.gen(function* checksModelFilesAndTruncates() {
       const fs = yield* FileSystem.FileSystem

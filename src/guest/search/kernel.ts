@@ -89,9 +89,22 @@ export function withSearchGuard<T>(run: (guard: SearchGuard) => T): T {
 }
 
 /**
+ * Unwinds a branch whose outcome is already recorded. Model cleanup can still throw, which must not end the search.
+ * An engine failure still does.
+ */
+export function discardBranch(k: { abort(): unknown }, guard: SearchGuard): void {
+  try {
+    k.abort()
+  } catch {
+    // The branch is over, so nothing is left to report this to.
+  }
+  guard.check()
+}
+
+/**
  * Runs one model under `hooks`: builds the `CheckAPI`, runs the model's top level and its actors to completion, and
  * reports each fork and outcome. Call it inside `Fx.use(Fx.handler(Search, ...)).run(...)` with a `prune`
- * clause that calls `k.abort()`, so every allocation here is per branch.
+ * clause that calls `discardBranch`, so every allocation here is per branch.
  */
 export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: SearchGuard, hooks: SessionHooks): void {
   const Actor = defineActorEffect()
@@ -416,6 +429,9 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
       daemon,
       condition: null,
       resume: () => {
+        // A resumed actor carries on in the same world, so it must keep the objects and variables it shares with
+        // other actors. Isolation here would copy them at every pause. The search's own handler isolates branches,
+        // and an actor paused at a fork resumes once in each of them, so this can't be `oneShot`.
         Fx.use(
           Fx.handler(Actor, {
             return(): void {},
@@ -432,7 +448,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
                 },
               })
             },
-          }),
+          }, { isolate: false }),
         ).run(() => {
           const result = body()
           checkActive()

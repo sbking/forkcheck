@@ -95,6 +95,73 @@ for (const vm of vms) {
       }
     }
 
+    const maker = (rest: string, writer = "shared[0].n = 1; wrote = true") =>
+      model(`
+        const shared = []
+        let wrote = false
+        c.spawn("maker", () => { const mine = { n: 0 }; shared.push(mine); ${rest} })
+        c.spawn("writer", () => { c.waitUntil(() => shared.length === 1); ${writer} })
+        c.join()
+      `)
+
+    it("fails when another actor changes an object its maker still holds", async () => {
+      const source = maker('c.waitUntil(() => wrote); c.assert(mine.n === 0, "the write was seen")')
+      const run = await checkSource(source, { vm })
+      expect(run.counterexamples).toMatchObject([{ message: "the write was seen" }])
+      const [found] = run.counterexamples
+      assert.deepEqual((await replay(source, found?.decisions ?? [], { vm })).counterexamples, run.counterexamples)
+    })
+
+    for (const [name, source] of [
+      ["wait on its own object", maker("c.waitUntil(() => mine.n === 1)")],
+      ["recognise its own object after a pause", maker('c.yield(); c.assert(mine === shared[0], "split")')],
+      [
+        "see a write made through the shared reference",
+        maker('c.waitUntil(() => shared[0].n === 1); c.assert(mine.n === 1, "stale")'),
+      ],
+      [
+        "wait for a variable its child changes",
+        model(`
+        c.spawn("parent", () => {
+          let done = false
+          c.spawn("child", () => { c.yield(); done = true })
+          c.waitUntil(() => done)
+        })
+      `),
+      ],
+    ] as const) {
+      it(`lets an actor ${name}`, async () => {
+        expect((await checkSource(source, { vm })).status).toBe("PASS")
+      })
+    }
+
+    for (const strategy of ["bfs", "dfs", "hybrid"] as const) {
+      it(`${strategy} keeps a paused actor's objects apart between branches`, async () => {
+        const run = await checkSource(
+          model(`
+          const shared = []
+          c.spawn("maker", () => {
+            const mine = { n: 0 }
+            let local = 0
+            shared.push(() => { local++; mine.n++ })
+            c.yield()
+            if (c.maybe("first")) shared[0]()
+            c.yield()
+            if (c.maybe("second")) shared[0]()
+            c.assert(false, local + "," + mine.n)
+          })
+          c.spawn("other", () => { c.yield(); c.yield() })
+        `),
+          { vm, strategy, findAll: true, maxCounterexamples: 1000 }
+        )
+        for (const { message, trace } of run.counterexamples) {
+          const calls = trace.filter((event) => event.kind === "choice" && event.index === 1).length
+          expect(message).toBe(`${calls},${calls}`)
+        }
+        expect(new Set(run.counterexamples.map(({ message }) => message))).toEqual(new Set(["0,0", "1,1", "2,2"]))
+      })
+    }
+
     it("rejects a forged Promise without reading its tag getter", async () => {
       const source = model(`
         const fake = Object.create(Promise.prototype)

@@ -1,7 +1,7 @@
 import type { Continuation, FxGlobal } from "forkscript/effect"
 
 import { defineSearchEffect } from "./effects.ts"
-import { runModel, type SearchGuard, withSearchGuard } from "./kernel.ts"
+import { discardBranch, runModel, type SearchGuard, withSearchGuard } from "./kernel.ts"
 import type { ExploreConfig, ForkKind, QueuedBranch, Session, TraceEvent } from "./types.ts"
 
 declare const Fx: FxGlobal
@@ -198,7 +198,7 @@ function runExplore(config: ExploreConfig, loadModel: () => unknown, guard: Sear
       },
       prune(k): void {
         metrics.value.continuationsCaptured++
-        k.abort()
+        discardBranch(k, guard)
       },
     }),
   ).run(() => {

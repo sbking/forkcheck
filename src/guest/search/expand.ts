@@ -1,7 +1,7 @@
 import type { Continuation, FxGlobal } from "forkscript/effect"
 
 import { defineSearchEffect } from "./effects.ts"
-import { runModel, type SearchGuard, withSearchGuard } from "./kernel.ts"
+import { discardBranch, runModel, type SearchGuard, withSearchGuard } from "./kernel.ts"
 import type { ExpandConfig, Session } from "./types.ts"
 
 declare const Fx: FxGlobal
@@ -65,7 +65,7 @@ function runExpandPrefix(config: ExpandConfig, loadModel: () => unknown, guard: 
         queue.value.push({ continuation: k, optionCount })
       },
       prune(k): void {
-        k.abort()
+        discardBranch(k, guard)
       },
     }),
   ).run(() => {

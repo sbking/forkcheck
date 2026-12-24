@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **A model could pass when it should fail.** After an actor paused, it kept its own copy of any object it had created, so changes by other actors through a shared reference were missed. The same fault could report a false failure or deadlock, including when an actor waited for a variable its child changes. Both VMs were affected. Re-run models where an actor creates an object or variable, shares it with another actor and then uses it after `yield` or `waitUntil`.
+- `--json` output over 64 KB is no longer cut off when you pipe it and the search finds a counterexample.
+
 ## 0.2.1 - 2026-12-23
 
 - The Rust runner no longer stops with "Internal interpreter error" when a `finally` block contains a function that declares its own local variables, such as a cleanup helper. The TypeScript VM was not affected.
