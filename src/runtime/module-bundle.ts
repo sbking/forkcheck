@@ -137,7 +137,8 @@ export const bundleModules = Effect.fnUntraced(function* bundleModules(
   entry: ModelModule,
   files: ModelModules,
   callSites: readonly Edit[],
-  wrap: (model: string) => string
+  wrap: (model: string) => string,
+  guards: string
 ) {
   const linked = new Map<string, LinkedModule>()
   const order: LinkedModule[] = []
@@ -171,10 +172,13 @@ export const bundleModules = Effect.fnUntraced(function* bundleModules(
   // Every import captures the same namespace object, even across a back edge.
   // Each module defines its exports there before it runs, and reads imported bindings on demand.
   const parts = [
-    "function() {",
+    `function(${guards}) {`,
     `const modules = [${order.map(() => "{}").join(",")}];`,
     'for (const module of modules) Object.defineProperty(module, "__esModule", { value: true });',
   ]
+  // A back edge to the entry can invoke the model during cleanup or with
+  // pending operands. This also covers self-imports and re-export chains.
+  if (guards && backEdges.has(root)) parts.push(`${guards}.reentrant();`)
   for (const target of backEdges) {
     parts.push(
       `for (const name of ${JSON.stringify([...target.exports])}) {`,

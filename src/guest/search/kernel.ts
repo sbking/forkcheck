@@ -114,12 +114,62 @@ export function sliceBounds() {
   return { bounds, asyncTruncated }
 }
 
+interface SiteGuards {
+  reentrant(): void
+  read(site: number, receiver: unknown, key: string, method: boolean): unknown
+}
+
+// ForkScript materializes unsupported operations as ordinary JS errors inside
+// catch blocks. Re-throw its diagnostics to preserve the VM kind and location.
+function unsupportedOperation(error: unknown): boolean {
+  if (!(error instanceof SyntaxError || error instanceof TypeError || error instanceof RangeError)) return false
+  const text = Object.getOwnPropertyDescriptor(error, "message")?.value
+  if (typeof text !== "string") return false
+  if (error instanceof SyntaxError) {
+    return text === "Class static blocks are not supported. Assign static fields instead." ||
+      text === "Private class members (#name) are not supported. Use a regular property instead." ||
+      text === "new.target is not supported." || text === "'super' is only supported in class methods." ||
+      text === "Destructuring into super.x is not supported." ||
+      text === "super() inside an arrow function is not supported. Call super() directly in the constructor." ||
+      (text.startsWith("Syntax '") && text.includes("' is not supported. This is a restricted JavaScript-like language."))
+  }
+  if (error instanceof RangeError) {
+    return text === "Maximum call stack size exceeded" || (text.startsWith('The "') && text.endsWith('" encoding is not supported; only UTF-8 is.'))
+  }
+  return /^(Array( assignment|\.(push|unshift|fill|splice))|Object( assignment|\.assign)) result contains a circular value\.$/.test(text) ||
+    text === "The Function constructor is not supported; write the function inline." ||
+    text === "Classes extending null are not supported." ||
+    text === "Resizable ArrayBuffers (maxByteLength) are not supported." ||
+    text === "Accessor properties are not supported on array elements; store the value or use a plain object." ||
+    text === "Making an array's length read-only is not supported; use Object.freeze." ||
+    (text.startsWith("Object(") && text.endsWith(") wrapper objects are not supported; use the primitive value directly.")) ||
+    (text.startsWith("Extending the built-in ") && text.endsWith(" is not supported. Only classes and Error types can be extended.")) ||
+    text.endsWith(" is not a constructor: only classes can be constructed with new. Use a class, or call it as a function that returns an object.") ||
+    (text.startsWith("new ") && text.includes("(...) is not supported; call ") && text.endsWith("(...) without new instead."))
+}
+
+// Prototype identity avoids reading Symbol.toStringTag, which may be a getter.
+// Bound generator functions have an ordinary Function prototype, so check the
+// iterator returned by the call as well.
+const generatorFunction = Object.getPrototypeOf(function* () {})
+const asyncGeneratorFunction = Object.getPrototypeOf(async function* () {})
+function isGeneratorBody(body: object): boolean {
+  const proto: unknown = Object.getPrototypeOf(body)
+  return proto === generatorFunction || proto === asyncGeneratorFunction
+}
+function returnsGenerator(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false
+  const proto: unknown = Object.getPrototypeOf(value)
+  const parent: unknown = proto && Object.getPrototypeOf(proto)
+  return parent === generatorFunction.prototype || parent === asyncGeneratorFunction.prototype
+}
+
 /**
  * Runs one model under `hooks`: builds the `CheckAPI`, runs the model's top level and its actors to completion, and
  * reports each fork and outcome. Call it inside `Fx.use(Fx.handler(Search, ...)).run(...)` with a `prune`
  * clause that calls `discardBranch`, so every allocation here is per branch.
  */
-export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: SearchGuard, hooks: SessionHooks): void {
+export function runModel(Search: SearchEffect, loadModel: (sites: SiteGuards) => unknown, guard: SearchGuard, hooks: SessionHooks): void {
   const Actor = defineActorEffect()
   const fibers: Array<GuestFiber> = []
   /** Every spawned actor's frame, in spawn order (its index is its `actorId`), finished ones included. */
@@ -145,6 +195,29 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
   }
   let stateReader: (() => unknown) | null = null
   let watcher: (() => unknown) | null = null
+  let reentrant = false
+  const unsafeReads = new Set<number>()
+  const push = Array.prototype.push
+  const add = Set.prototype.add
+  const sites: SiteGuards = {
+    reentrant() { reentrant = true },
+    read(site, receiver, key, method) {
+      // Check *before* the read. A getter can delete itself or return different
+      // functions. Once unsafe, keep this site disabled even across re-entry.
+      if (stateReader !== null && typeof receiver === "object" && receiver !== null) {
+        const own = Object.getOwnPropertyDescriptor(receiver, key)
+        if (!method && own && Object.hasOwn(own, "value")) return receiver
+        if (method && !own) {
+          const proto = Object.getPrototypeOf(receiver)
+          const builtin = key === "push" && proto === Array.prototype ? push :
+            key === "add" && proto === Set.prototype ? add : undefined
+          if (builtin && Object.getOwnPropertyDescriptor(proto, key)?.value === builtin) return receiver
+        }
+      }
+      unsafeReads.add(site)
+      return receiver
+    },
+  }
 
   // A callback can itself perform a choice. The predicate scan's current
   // index and partial runnable set (or the pending projection/verdict) are
@@ -238,7 +311,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
       return
     }
     if (callbackDepth > 0) return
-    if (site === -3 || activeJoin === -3 || frames.some(frame =>
+    if (reentrant || unsafeReads.has(site) || site === -3 || activeJoin === -3 || frames.some(frame =>
       frame.status !== "done" && (frame.site === -3 || (frame.locals !== null && frame.localKey === null)))) {
       hooks.skipped?.(false)
       return
@@ -366,6 +439,12 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
     return ready
   }
 
+  const finishFrame = (frame: ActorFrame) => {
+    frame.status = "done"
+    frame.locals = null
+    frame.localKey = null
+  }
+
   const dispatch = (line: number, site: number): void => {
     while (fibers.length > 0) {
       const runnable: Array<number> = []
@@ -424,6 +503,11 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
       try {
         fiber.resume()
         checkActive()
+      } catch (error) {
+        // This fiber was removed from the queue. If main catches the throw
+        // and joins again, only the survivor can be running at its next step.
+        finishFrame(fiber.frame)
+        throw error
       } finally {
         currentActor = previousActor
         currentFrame = previousFrame
@@ -435,6 +519,7 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
     enter(line)
     if (typeof actor !== "string" || !actor) return guard.fatal("spawn() expects a nonempty actor name")
     if (typeof body !== "function") return guard.fatal(`spawn("${actor}") expects a function body`)
+    if (isGeneratorBody(body)) return guard.fatal(`spawn("${actor}") body must not be a generator. Use a synchronous function and check.yield().`)
     if (options !== undefined && !isPlainObject(options)) {
       return guard.fatal(`spawn("${actor}", body, options) expects an options object`)
     }
@@ -485,9 +570,8 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
           if (isThenable(result)) {
             return guard.fatal(`spawn("${actor}") body must be synchronous; use yield() instead of await`)
           }
-          frame.status = "done"
-          frame.locals = null
-          frame.localKey = null
+          if (returnsGenerator(result)) return guard.fatal(`spawn("${actor}") body must not be a generator. Use a synchronous function and check.yield().`)
+          finishFrame(frame)
         })
       },
     })
@@ -845,16 +929,18 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
     watch,
   }
 
-  const modelFn = loadModel()
+  const modelFn = loadModel(sites)
   if (typeof modelFn !== "function") {
     return guard.fatal("Model module must export a function (default or named `model`)")
   }
+  if (isGeneratorBody(modelFn)) return guard.fatal("Top-level model must not be a generator. Export a synchronous function.")
   try {
     const result = modelFn(api)
     checkActive()
     if (isThenable(result)) {
       return guard.fatal("Top-level model must be synchronous; use spawn() + yield() or exploreAsync()")
     }
+    if (returnsGenerator(result)) return guard.fatal("Top-level model must not be a generator. Export a synchronous function.")
     // Implicit join and completion are unique synthetic program counters.
     drainFibers(0, -1)
     checkActive()
@@ -869,12 +955,12 @@ export function runModel(Search: SearchEffect, loadModel: () => unknown, guard: 
     if (terminal !== null) return
     // Before the first fork there is no schedule to replay. Keep the VM's
     // original diagnostic and location for unconditional model errors.
-    if (session.decisions.length === 0) throw error
+    if (session.decisions.length === 0 || unsupportedOperation(error)) throw error
     terminal = "fail"
     const stack = error instanceof Error ? Object.getOwnPropertyDescriptor(error, "stack")?.value : undefined
     // Formatting a thrown object via String could call back into the model.
     const message = typeof stack === "string" && stack ? stack.split("\n    at ")[0]
-      : typeof error === "object" || typeof error === "function" ? safeEncodeJson(error) : String(error)
+      : error !== null && (typeof error === "object" || typeof error === "function") ? safeEncodeJson(error) : String(error)
     guard.check()
     hooks.fail(`Uncaught ${message}`, session, typeof stack === "string" ? stack : "")
   }

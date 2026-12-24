@@ -183,10 +183,11 @@ const rewriteModel = Effect.fnUntraced(function* rewriteModel(module: ModelModul
   const entry = entryFunctionOf(rewrite, program, entryName)
   const entryLocation = locationOf(entry ?? program.body[0] ?? program, module)
   const modules = module.requests.length === 0 ? undefined : options.modules
+  const guards = options.callSiteHook?.includeSite ? `${rewrite.binding}Sites` : ""
   const edits =
     entry === undefined || options.callSiteHook === undefined
       ? []
-      : callSiteEdits(entry, js, options.callSiteHook, program)
+      : callSiteEdits(entry, js, options.callSiteHook, program, guards)
   const { callSiteHook } = options
   const wrap = (model: string) =>
     callSiteHook?.includeSite && edits.length > 0 ? checkedModel(model, callSiteHook) : model
@@ -195,7 +196,7 @@ const rewriteModel = Effect.fnUntraced(function* rewriteModel(module: ModelModul
   )
 
   if (modules !== undefined) {
-    const result = yield* bundleModules(module, modules, edits, wrap)
+    const result = yield* bundleModules(module, modules, edits, wrap, guards)
 
     if (!result.hasEntry) {
       return yield* missingEntry(module)
@@ -221,7 +222,7 @@ const rewriteModel = Effect.fnUntraced(function* rewriteModel(module: ModelModul
   )
 
   const required = {
-    source: `function() {\n${applyEdits(js, [...rewrite.edits, ...edits])}\n;return ${wrap(entryName)};\n}`,
+    source: `function(${guards}) {\n${applyEdits(js, [...rewrite.edits, ...edits])}\n;return ${wrap(entryName)};\n}`,
     entryName,
     entryLocation,
     lineOffset: 1,

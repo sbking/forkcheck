@@ -27,6 +27,42 @@ const project = Effect.gen(function* project() {
 })
 
 layer(ForkCheckNodeLayer)("file model modules", (it) => {
+  for (const vm of process.env.FORKCHECK_REQUIRE_RUST === "1" ? (["ts", "rust"] as const) : (["ts"] as const)) {
+    for (const [name, statement, dependency] of [
+      [
+        "a default import",
+        'import {again} from "./h.js"',
+        'import model from "./model.js"; export const again=c=>model(c)',
+      ],
+      ["a self import", 'import again from "./model.js"', ""],
+      ["a namespace import", 'import * as self from "./model.js"; const again=c=>self.default(c)', ""],
+      ["a re-export", 'import {again} from "./h.js"', 'export {default as again} from "./model.js"'],
+    ] as const) {
+      it.effect(`keeps pending cleanup across ${name} on ${vm}`, () =>
+        Effect.gen(function* reentered() {
+          const { write, engine } = yield* project
+          if (dependency) yield* write("h.ts", dependency)
+          const path = yield* write(
+            "model.ts",
+            `${statement}
+            let depth=0
+            export default function model(c){
+              const {stateKey,step,maybe}=c
+              if(depth){ step("cleanup");return }
+              stateKey(()=>0)
+              depth=1
+              try{if(!maybe("commit"))return}finally{again(c)}
+              c.assert(false,"continued")
+            }`
+          )
+          const result = yield* engine.checkFile(path, { vm })
+          assert.equal(result.counterexamples[0]?.message, "continued")
+          assert.deepEqual(result.counterexamples[0]?.decisions.map(Number), [1])
+        })
+      )
+    }
+  }
+
   it.effect("links one copy per file, preserves live bindings and isolates same-named sibling helpers", () =>
     Effect.gen(function* linkedGraph() {
       const { write, engine } = yield* project

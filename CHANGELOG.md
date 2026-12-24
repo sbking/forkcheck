@@ -3,20 +3,24 @@
 ## Unreleased
 
 - A model could pass when cleanup hid a pending return, throw, break or continue, or when a choice hid an earlier operand or a different list of options.
+- Generator helpers, circular imports back to the model and a second join after a worker threw could hide failures.
+- Generator functions used as models or actor bodies now give an error. Their bodies never ran.
 - State keys could merge a shared object with a copy or erase differences in property order, prototypes, hidden properties and frozen data. Searches that distinguish insertion order can visit more states.
 - Recording an async result could run a getter before the verdict and hide a failure.
+- **A model that replaces a method of `check` now calls its own method.** After `check.assert = mine`, or `check = { ...check, assert: mine }`, a direct call such as `check.assert(ok)` still ran the original.
+- In models that use imports, reading an exported variable before its declaration runs throws, as in JavaScript. It used to give `undefined`, which could hide a bug. Importers also see values that a module assigns by destructuring.
+- A runtime `module "name" { ... }` without `declare` was dropped silently. It is now refused, like other runtime namespaces.
 - **`using` and `await using` are refused.** They never released anything, so a model could pass when it should fail, or report a deadlock that can't happen. The error points at the declaration. Use `try` and `finally` instead, and re-run any model that used them.
 - **A long flag with one dash is an error.** `forkcheck model.ts -vm ts` used to print the version, exit 0 and check nothing. It now exits 3 and suggests `--vm`. Only `-help` and `-version` still work with one dash. Check your CI commands for this typo.
-- Uncaught exceptions after a decision now include a replay command and keep earlier counterexamples with `--all`.
-- Results now report unhandled Promise rejections, skipped state keys and incomplete tree recordings. Path inspection and prefix expansion show async schedule limits.
+- Uncaught JavaScript exceptions after a decision now include a replay command and keep earlier counterexamples with `--all`. Unsupported VM operations still exit 3.
+- Results now report unhandled Promise rejections, skipped state keys and incomplete tree recordings. Repeated warnings include a count. Path inspection and prefix expansion show async schedule limits.
 - A native runner that can't start, such as an empty or damaged file or one built for another system, no longer exits 1, the code for a counterexample. The default falls back to the TypeScript VM. `--vm rust` exits 3.
 - If ForkCheck itself crashes, it exits 3 and prints the reason on stderr.
 - Default runs work on older Linux systems, where the runner used to stop with "version `GLIBC_2.35' not found".
-- **A model that replaces a method of `check` now calls its own method.** After `check.assert = mine`, or `check = { ...check, assert: mine }`, a direct call such as `check.assert(ok)` still ran the original.
-- In models that use imports, reading an exported variable before its declaration runs throws, as in JavaScript. It used to give `undefined`, which could hide a bug. Importers also see values that a module assigns by destructuring.
 - `export const a = 1, b = 2` works in models that use imports. It used to fail with "Unknown identifier 'b'".
 - The words `module` and `namespace` no longer make valid TypeScript fail, for example in a comment above `value! / 2`. A namespace inside `declare namespace` works too.
 - Traces and `stateKey` now recognize destructured methods and local aliases of `check` and its methods.
+- Choices assigned to fields of a `const` object or passed directly to a fixed helper or array `push` can still merge states. ForkCheck skips visits with pending arguments or operands, mutable receivers, generator or async helpers and uncertain callers such as `forEach` callbacks and actor factories. These searches may hit a limit sooner.
 - Imports from `.` and `..` work. An import that ends in a slash no longer finds a file beside the missing directory.
 - `--timeout-ms` above 2147483647 no longer times out at once on the TypeScript VM.
 - A timeout message says how to get partial counts.

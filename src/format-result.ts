@@ -167,8 +167,9 @@ export const formatResult = (result: CheckResult, replayCommand?: (decisions: st
   if (result.treeOverflow) bound.push(`Recorded tree incomplete. Reached maxTreeNodes=${result.tree?.length}.`)
   for (const warning of result.warnings ?? []) {
     const at = warning.location
+    const repetitions = warning.count ? ` (${warning.count} occurrences)` : ""
     bound.push(
-      `Warning${at ? ` at ${at.file ?? "model.ts"}:${at.line}:${at.column + 1}` : ""}: ${warning.message.split("\n    at ")[0]}`
+      `Warning${at ? ` at ${at.file ?? "model.ts"}:${at.line}:${at.column + 1}` : ""}: ${warning.message.split("\n    at ")[0]}${repetitions}`
     )
   }
   const failures = result.counterexamples.flatMap((failure) => counterexampleLines(failure, replayCommand))

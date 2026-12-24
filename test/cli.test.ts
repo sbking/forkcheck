@@ -23,6 +23,29 @@ const runCli = Effect.fnUntraced(function* runCli(args: readonly string[], env: 
 }, Effect.scoped)
 
 layer(NodeServices.layer)("forkcheck CLI", (it) => {
+  for (const vm of process.env.FORKCHECK_REQUIRE_RUST === "1" ? ["ts", "rust"] : ["ts"]) {
+    for (const [name, body, expected] of [
+      ["circular data", "const parent={kids:[]}; parent.kids.push({parent})", "circular value"],
+      ["function constructors", "function Thing(){}; new Thing()", "only classes can be constructed with new"],
+      ["primitive wrappers", "new Number(42)", "new Number(...) is not supported"],
+      ["class static blocks", "class A {static { A.n=1 }}", "Class static blocks are not supported"],
+    ] as const) {
+      it.effect(`reports ${name} after a decision as a VM error on ${vm}`, () =>
+        Effect.gen(function* unsupportedOperation() {
+          const fs = yield* FileSystem.FileSystem
+          const path = yield* Path.Path
+          const dir = yield* fs.makeTempDirectoryScoped()
+          const file = path.join(dir, "limit.ts")
+          yield* fs.writeFileString(file, `export default c=>{c.maybe("bit");${body}}`)
+          const result = yield* runCli([file, "--vm", vm])
+          assert.strictEqual(result.exitCode, 3)
+          assert.include(result.stderr, expected)
+          assert.notInclude(result.stdout, "COUNTEREXAMPLE")
+        })
+      )
+    }
+  }
+
   it.effect("reports a counterexample with a replay command that reproduces it", () =>
     Effect.gen(function* reportsCounterexampleReplayCommandReproduces() {
       const found = yield* runCli(["scenario", "fencing-lock"])
