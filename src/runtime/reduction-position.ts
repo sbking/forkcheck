@@ -2,11 +2,10 @@ import type { AnyNode, CallExpression, Identifier, MemberExpression } from "acor
 
 import type { FunctionNode } from "./call-site-instrumentation.ts"
 
-export interface ReadGuard {
-  readonly receiver: Identifier
-  readonly key: string
-  readonly method: boolean
-}
+export type ReadGuard =
+  | { readonly kind: "data"; readonly receiver: Identifier; readonly key: string }
+  | { readonly kind: "method"; readonly receiver: Identifier; readonly key: string; readonly span: AnyNode }
+  | { readonly kind: "index"; readonly receiver: Identifier }
 
 type Bindings = ReadonlyMap<string, { readonly kind: string }>
 
@@ -38,10 +37,11 @@ export const reductionOwner = (
   call: CallExpression,
   ancestors: readonly AnyNode[],
   bindings: Bindings,
-  choice = false,
+  kind: "choice" | "helper" | "other",
   reads?: ReadGuard[]
 ): FunctionNode | undefined => {
   let child: AnyNode = call
+  const choice = kind === "choice"
   let unchanged = choice && literalChoice(call)
   for (let i = ancestors.length - 1; i >= 0; i--) {
     const node = ancestors[i]
@@ -68,12 +68,25 @@ export const reductionOwner = (
         const { left } = node
         if (child !== node.right) return undefined
         if (left.type === "MemberExpression") {
+          if (!stable(left.object, bindings)) return undefined
           const key = staticKey(left)
-          if (!choice || !stable(left.object, bindings) || key === undefined) return undefined
-          if (node.operator !== "=") {
+          if (key === undefined) {
+            // A simple index is still live at a literal choice. An object
+            // could run arbitrary code when converted to a property key.
+            if (
+              node.operator !== "=" ||
+              child !== call ||
+              !unchanged ||
+              !reads ||
+              !left.computed ||
+              left.property.type !== "Identifier"
+            )
+              return undefined
+            reads.push({ kind: "index", receiver: left.property })
+          } else if (node.operator !== "=") {
             if (!reads) return undefined
-            reads.push({ receiver: left.object, key, method: false })
-          }
+            reads.push({ kind: "data", receiver: left.object, key })
+          } else if (!choice && !(kind === "helper" && child === call)) return undefined
         } else if (left.type !== "Identifier") return undefined
         if (node.operator !== "=") {
           const first = child === call || (child.type === "ConditionalExpression" && child.test === call)
@@ -82,19 +95,33 @@ export const reductionOwner = (
         unchanged = false
         break
       }
-      case "BinaryExpression":
-        if (child === node.right && node.left.type !== "Literal" && !(unchanged && node.left.type === "Identifier"))
-          return undefined
+      case "BinaryExpression": {
+        const { left } = node
+        if (child !== node.right || left.type === "Literal") break
+        if (!unchanged) return undefined
+        if (left.type === "Identifier") break
+        if (left.type !== "MemberExpression" || !stable(left.object, bindings) || !reads) return undefined
+        const key = staticKey(left)
+        if (key === undefined) return undefined
+        reads.push({ kind: "data", receiver: left.object, key })
         break
+      }
       case "CallExpression": {
         if (child === node.callee) break
-        if (!choice || child !== call || node.arguments[0] !== call) return undefined
+        if (!choice || child !== call) return undefined
         const fn = node.callee
+        const [first, second] = node.arguments
         if (fn.type === "MemberExpression" && stable(fn.object, bindings) && reads) {
           const key = staticKey(fn)
-          if (key !== "push" && key !== "add") return undefined
-          reads.push({ receiver: fn.object, key, method: true })
-        } else if (fn.type !== "Identifier" || bindings.get(fn.name)?.kind !== "helper" || !unchanged) return undefined
+          if (first !== call || (key !== "push" && key !== "add")) return undefined
+          // Parentheses around only part of an optional chain would break short-circuiting.
+          const chain = ancestors.findLast((outer) => outer.type === "ChainExpression" && outer.start === node.start)
+          reads.push({ kind: "method", receiver: fn.object, key, span: chain ?? node })
+        } else {
+          if (fn.type !== "Identifier" || bindings.get(fn.name)?.kind !== "helper" || !unchanged) return undefined
+          if (first !== call && !(second === call && (first?.type === "Identifier" || first?.type === "Literal")))
+            return undefined
+        }
         unchanged = false
         break
       }

@@ -102,7 +102,7 @@ Both deposits can read zero, so the second write can erase the first. Use `balan
 
 File checks and replays resolve static relative imports such as `./bank`, `./bank.ts`, `../fees`, and directory indexes, including `.` and `..`. A specifier that ends in a slash, such as `./bank/`, always names a directory. The `./bank.js` import above falls back to `bank.ts` when there is no JavaScript file. ForkCheck erases type-only imports.
 
-You can destructure the parameter, as in `({ spawn, join }: CheckAPI)`, or give it or one of its methods another name. Traces still show the line of each call, and the same `stateKey` rules apply. ForkCheck can't follow the API into a helper outside the default export, a property such as `ctx.check`, a variable you reassign, or a model wrapped in another function. Calls made that way work, but they have no line number and never merge states. If your model replaces a method, as in `check.step = mine`, its calls run your method, and states stop merging once one does.
+You can destructure the parameter, as in `({ spawn, join }: CheckAPI)`, or give it or one of its methods another name. Traces still show the line of each call, and the same `stateKey` rules apply. ForkCheck can't follow the API into a helper outside the default export, a property such as `ctx.check`, a variable you reassign, or a model wrapped in another function. Calls made that way work, but they have no line number and never merge states. If your model replaces a method, as in `check.step = mine`, its calls run your method, and states stop merging once one does. If only some branches replace a method, record which version is installed in your key.
 
 ## CheckAPI at a glance
 
@@ -152,13 +152,15 @@ At a choice, ForkCheck encodes the ordered options and your projection together.
 
 A local synchronous function declared inside the default export or assigned to a `const` there can use automatic reduction when every reference is a direct call or an actor body and every caller is safe to reduce. **Include the helper's arguments and the caller's position in your key whenever they affect what happens next.** Two calls to `worker(id)` can reach the same line inside the helper with different work left to do.
 
-For example, `s.ok = check.maybe("ok")` and `slots[0] = check.choose("n", [0, 1])` can reduce with a `const` receiver. ForkCheck can also reduce a choice in the first property of an object, after a literal operand or as the first argument to a fixed local helper, array `push` or Set `add`. An update such as `s.n += check.maybe("bit") ? 1 : 0` needs an own data property and a literal label.
+Assignments such as `s.ok = check.maybe("ok")` and `s.ok = flaky()` can reduce when `s` is a `const` and `flaky` is a safe local helper. A module-level, destructured or `for...of` constant works too. For `for (const node of nodes)`, include the current position in the key if it matters which node is next.
+
+ForkCheck can reduce a choice in the first property of an object, after a literal operand or as the first argument to a fixed local helper, array `push` or Set `add`. With literal labels and options, it can also reduce `slots[i] = check.choose("n", [0, 1])`, `add(n, check.choose("d", [0, 1]))` and `s.n = (s.n + check.choose("d", [0, 1])) % 3`. Keep the index or earlier operand in the key. Use a string or number for `i`, a `const` for the receiver and an own data property for a field read, including in `s.n += check.maybe("bit") ? 1 : 0`.
 
 ForkCheck skips automatic visits when it can't account for an operation still in progress.
 
 - A `finally` block may have a pending return, throw, break or continue. This protection also applies while an actor or join is suspended there.
-- An expression may hold an earlier argument, object property, array element or template substitution. Mutable receivers, dynamic assignment targets and calls through getters can also prevent reduction. Save intermediate results in the key and put the choice in its own statement.
-- A helper has an uncertain caller, runs as a generator or async function, or escapes as a value. Examples include spawning actors in a `forEach` callback and returning actor functions from a factory.
+- An expression may hold an earlier argument, object property, array element or template substitution. Mutable receivers, dynamic assignment targets and calls through getters can also prevent reduction. For example, in `n + roll()` the helper can change `n` before it makes a choice. Save intermediate results in the key and put the choice in its own statement.
+- A helper has an uncertain caller, runs as a generator or async function, or escapes as a value. Even an unused function that calls the helper can prevent reduction. Examples include spawning actors in a `forEach` callback and returning actor functions from a factory.
 - The model can call itself again, including through a circular import back to the entry module. This can disable automatic reduction throughout the model.
 
 These restrictions also cover helpers called from skipped positions. ForkCheck waits for predicates, projections, watchers and verdicts to finish. `metrics.unknownSiteSkips` counts visits skipped for missing source positions. `metrics.unsafeStateSkips` counts other visits skipped for incomplete control state or opaque data.
@@ -169,7 +171,7 @@ Use acyclic plain objects, arrays, Maps, Sets and primitive data. Keys preserve 
 
 `metrics.statesVisited` counts distinct keys and `metrics.dedupPruned` counts duplicate visits. A shorter path may reopen a state with more depth left. Replay bypasses deduplication. `treeOverflow: true` means the recording hit `maxTreeNodes` even if the search finished. In `expandPrefix` and `inspectPath`, a fork with `maxAsyncBranches` lists only part of its schedules. Check `bounds` for cutoffs even before the requested prefix.
 
-A failed assertion or prune ends the branch even if a `finally` block returns. Invalid API calls and unsupported continuation captures stop the search with exit code 3 even if the model catches the error. An unsupported VM operation, such as making a circular object or running a class static block, remains an execution error after a decision. So does a name the VM doesn't know, whether it is a missing global such as `Proxy` or a misspelled variable.
+A failed assertion or prune ends the branch even if a `finally` block returns. Invalid API calls and unsupported continuation captures stop the search with exit code 3 even if the model catches the error. An unsupported VM operation, such as making a circular object or running a class static block, remains an execution error after a decision. So does a name the VM doesn't know, whether it is a missing global such as `Proxy` or a misspelled variable. Runaway recursion that exhausts the call stack also exits with code 3.
 
 You can catch ordinary JavaScript exceptions and rejected I/O. After a branch decision, an uncaught JavaScript exception becomes a replayable counterexample marked `exception: true`. With `--all`, other failures remain in the report. An exception before any decision remains an execution error.
 

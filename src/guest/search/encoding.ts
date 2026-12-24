@@ -1,3 +1,11 @@
+// ForkScript prints the callee in "not a function" errors. Drop only the
+// compiler's call-site hook, for both uncaught errors and recorded failures.
+export function modelErrorMessage(message: string): string {
+  return message
+    .replace(/^TypeError: (\S+)\.__at\(\.\.\.\)\.(\w+ is not a function\.)(\n|$)/, "TypeError: $1.$2$3")
+    .replace(/^TypeError: __forkcheckAt_*\d+\.call\(\.\.\.\)\.(\w+ is not a function\.)(\n|$)/, "TypeError: $1$2")
+}
+
 /** Shared primitive tags. In particular, JSON numbers alone lose -0, NaN and infinities. */
 function primitive(value: unknown): Array<unknown> | null {
   if (value === null) return ["null"]
