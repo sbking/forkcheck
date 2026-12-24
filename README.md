@@ -169,7 +169,7 @@ Use acyclic plain objects, arrays, Maps, Sets and primitive data. Keys preserve 
 
 `metrics.statesVisited` counts distinct keys and `metrics.dedupPruned` counts duplicate visits. A shorter path may reopen a state with more depth left. Replay bypasses deduplication. `treeOverflow: true` means the recording hit `maxTreeNodes` even if the search finished. In `expandPrefix` and `inspectPath`, a fork with `maxAsyncBranches` lists only part of its schedules. Check `bounds` for cutoffs even before the requested prefix.
 
-A failed assertion or prune ends the branch even if a `finally` block returns. Invalid API calls and unsupported continuation captures stop the search with exit code 3 even if the model catches the error. An unsupported VM operation such as making a circular object or running a class static block remains an execution error after a decision.
+A failed assertion or prune ends the branch even if a `finally` block returns. Invalid API calls and unsupported continuation captures stop the search with exit code 3 even if the model catches the error. An unsupported VM operation, such as making a circular object or running a class static block, remains an execution error after a decision. So does a name the VM doesn't know, whether it is a missing global such as `Proxy` or a misspelled variable.
 
 You can catch ordinary JavaScript exceptions and rejected I/O. After a branch decision, an uncaught JavaScript exception becomes a replayable counterexample marked `exception: true`. With `--all`, other failures remain in the report. An exception before any decision remains an execution error.
 
@@ -201,7 +201,7 @@ if (failure) await replayFile("model.ts", failure.decisions)
 
 ## Scope and limits
 
-ForkCheck runs pure JS and erasable TypeScript in a confined ForkScript VM. Keep the exported function synchronous. Use `exploreAsync` for real Promise scheduling and `spawn` with `yield` for explicit boundaries. Numeric and string enums work. Base class declarations can use private instance fields with literal initializers and direct field access. Use a WeakMap for more complex private state and plain objects for namespaces. `using` and `await using` are refused because the VM would never dispose the value. Release it in a `finally` block. There are no host I/O calls, dynamic module loading, or external npm runtime imports. Stub storage, time, and network effects with explicit state and choices. Relative modules may refer to each other through deferred reads, such as mutually recursive functions. Avoid reading cyclic exports during initialization. Source strings and browser checks have no filesystem resolver.
+ForkCheck runs pure JS and erasable TypeScript in a confined ForkScript VM. Keep the exported function synchronous. Use `exploreAsync` for real Promise scheduling and `spawn` with `yield` for explicit boundaries. Numeric and string enums work. Base class declarations can use private instance fields with literal initializers and direct field access. Use a WeakMap for more complex private state and plain objects for namespaces. `using` and `await using` are refused because the VM would never dispose the value. Release it in a `finally` block. There are no host I/O calls, dynamic module loading, or external npm runtime imports. Stub storage, time, and network effects with explicit state and choices. Relative modules may refer to each other through deferred reads, such as mutually recursive functions. Reading a cyclic export before its declaration runs throws, as in JavaScript. The object from `import * as` lists names in JavaScript's order, but `Object.getOwnPropertyDescriptor` can describe its properties differently. Source strings and browser checks have no filesystem resolver.
 
 ### Where results differ from JavaScript
 
@@ -214,6 +214,7 @@ ForkScript behaves differently from JavaScript in a few places. Each one can tur
 | A Promise given an object whose `then` is a getter | Runs the getter at once | Runs the getter in a later Promise job | Use an ordinary `then` method. To model a value read at a certain moment, copy it into a variable first. |
 | `Promise.race([])` | Stays pending forever | Rejects with a `TypeError` | Don't race an empty list. To model a reply that never comes, leave it out of the race. |
 | Two actors looping with `for...of` over one built-in iterator, such as `jobs.values()`, that pause inside the loop | Each item goes to one actor | Items can be handled twice | Share the array and an index, or call `next()` yourself. |
+| `{ __proto__: base }` or `object.__proto__ = base` | Sets the prototype | Adds an ordinary property named `__proto__` | Use `Object.create(base)` or a class. |
 
 Objects cannot refer back to themselves, including through other objects. Use IDs for back references, such as a child’s `parentId`.
 

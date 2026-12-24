@@ -401,6 +401,11 @@ for (const vm of vms) {
       })
     }
 
+    it("reports a variable read before its declaration as a counterexample", async () => {
+      const result = await checkSource(model('c.maybe("x"); const read = () => b; read(); const b = 1'), { vm })
+      expect(result.counterexamples[0]?.message).toContain("Cannot access 'b' before initialization")
+    })
+
     it("keeps states apart when the model's own spawn runs a body twice", async () => {
       const source = model(`
         let n = 0

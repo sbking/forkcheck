@@ -29,6 +29,11 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
       ["function constructors", "function Thing(){}; new Thing()", "only classes can be constructed with new"],
       ["primitive wrappers", "new Number(42)", "new Number(...) is not supported"],
       ["class static blocks", "class A {static { A.n=1 }}", "Class static blocks are not supported"],
+      ["a global the VM lacks", "new Proxy({}, {})", "Unknown identifier 'Proxy'"],
+      ["a missing timer", "setTimeout(() => {}, 0)", "Unknown identifier 'setTimeout'"],
+      ["a missing namespace", "Reflect.ownKeys({})", "Unknown identifier 'Reflect'"],
+      ["a function the VM lacks", "Object.setPrototypeOf({}, null)", "Object.setPrototypeOf is not a function"],
+      ["a misspelled variable", "let count = 1; cuont++", "Unknown identifier 'cuont'"],
     ] as const) {
       it.effect(`reports ${name} after a decision as a VM error on ${vm}`, () =>
         Effect.gen(function* unsupportedOperation() {
@@ -242,6 +247,14 @@ layer(NodeServices.layer)("forkcheck CLI", (it) => {
       assert.strictEqual(killed.stdout, "")
       assert.include(killed.stderr, "SIGKILL")
       assert.notInclude(killed.stderr, "Using the TypeScript VM")
+      yield* fs.writeFileString(
+        env.FORKCHECK_RUST_RUNNER,
+        "#!/bin/sh\ncat >/dev/null\necho 'started search' >&2\nkill -KILL $$\n"
+      )
+      const explained = yield* runCli(args, env)
+      assert.strictEqual(explained.exitCode, 3)
+      assert.include(explained.stderr, "started search")
+      assert.notInclude(explained.stderr, "Using the TypeScript VM")
       assert.strictEqual((yield* runCli([...args, "--vm", "ts"], env)).exitCode, 0)
     }).pipe(Effect.scoped)
   )

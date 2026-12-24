@@ -5,6 +5,7 @@ import { transform } from "sucrase"
 import { CallSiteInsertion } from "./call-site-insertion.ts"
 import { callSiteEdits, checkedModel, functionNamed, isFunctionNode } from "./call-site-instrumentation.ts"
 import type { CallSiteHook, Edit, FunctionNode } from "./call-site-instrumentation.ts"
+import { bindDefaultExpression, freshName } from "./default-binding.ts"
 import type { ModelCompileError } from "./errors.ts"
 import { MissingModelExportError } from "./missing-model-export-error.ts"
 import { ModelFactory } from "./model-factory.ts"
@@ -30,36 +31,6 @@ export interface ModelFactoryOptions {
 
 const stripSync = (source: string): string =>
   transform(source, { transforms: ["typescript"], disableESTransforms: true }).code
-
-const EXPORT_DEFAULT_KEYWORDS = /^export(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n\r\u2028\u2029]*)*default/u
-
-const defaultKeywordEnd = (js: string, start: number): number => {
-  const match = EXPORT_DEFAULT_KEYWORDS.exec(js.slice(start))
-
-  return match === null ? start : start + match[0].length
-}
-
-const ENDS_WITH_SEMICOLON = /;\s*$/u
-
-const freshBinding = (js: string): string => {
-  let binding = "__forkcheckModel"
-
-  while (js.includes(binding)) {
-    binding = `${binding}_`
-  }
-
-  return binding
-}
-
-const insertionAt = (js: string, offset: number, length: number): CallSiteInsertion => {
-  const before = js.slice(0, offset)
-
-  return new CallSiteInsertion({
-    line: before.split("\n").length,
-    column: offset - before.lastIndexOf("\n") - 1,
-    length,
-  })
-}
 
 interface ModelRewrite {
   readonly js: string
@@ -98,27 +69,6 @@ const rewriteNamedExport = (rewrite: ModelRewrite, node: ExportNamedDeclaration)
   rewrite.edits.push(blankStatement(rewrite.js, node.start, node.end))
 }
 
-const bindDefaultExpression = (rewrite: ModelRewrite, node: ExportDefaultDeclaration) => {
-  const { js, binding } = rewrite
-  const keywords = blank(js, node.start, defaultKeywordEnd(js, node.start))
-  const head = `const ${binding} =`
-  const newline = keywords.text.indexOf("\n")
-  const firstLine = newline === -1 ? keywords.text.length : newline
-
-  rewrite.edits.push({ ...keywords, text: `${head}${keywords.text.slice(Math.min(head.length, firstLine))}` })
-
-  if (head.length > firstLine) {
-    rewrite.insertions.push(insertionAt(js, node.start + firstLine, head.length - firstLine))
-  }
-
-  if (!ENDS_WITH_SEMICOLON.test(js.slice(node.declaration.end, node.end))) {
-    rewrite.edits.push({ start: node.end, end: node.end, text: ";" })
-    rewrite.insertions.push(insertionAt(js, node.end, 1))
-  }
-
-  rewrite.defaultEntry = binding
-}
-
 const rewriteDefaultExport = (rewrite: ModelRewrite, node: ExportDefaultDeclaration) => {
   const { declaration } = node
 
@@ -138,7 +88,10 @@ const rewriteDefaultExport = (rewrite: ModelRewrite, node: ExportDefaultDeclarat
     rewrite.defaultFunction = declaration
   }
 
-  bindDefaultExpression(rewrite, node)
+  const { edits, insertions } = bindDefaultExpression(rewrite.js, node, rewrite.binding)
+  rewrite.edits.push(...edits)
+  rewrite.insertions.push(...insertions)
+  rewrite.defaultEntry = rewrite.binding
 }
 
 const entryFunctionOf = (rewrite: ModelRewrite, program: Program, entryName: string): FunctionNode | undefined => {
@@ -151,9 +104,11 @@ const entryFunctionOf = (rewrite: ModelRewrite, program: Program, entryName: str
     : functionNamed(program, rewrite.defaultReference)
 }
 
-const missingEntry = (module: ModelModule) =>
+const missingEntry = (module: ModelModule, conflict = false) =>
   new MissingModelExportError({
-    message: "Export a synchronous model as default or as a named `model` function.",
+    message: conflict
+      ? "More than one `export *` supplies `model`, so JavaScript exports neither. Export the one you want by name."
+      : "Export a synchronous model as default or as a named `model` function.",
     location: locationOf(module.program.body[0] ?? module.program, module),
   })
 
@@ -162,7 +117,7 @@ const rewriteModel = Effect.fnUntraced(function* rewriteModel(module: ModelModul
 
   const rewrite: ModelRewrite = {
     js,
-    binding: freshBinding(js),
+    binding: freshName("__forkcheckModel", [js]),
     edits: [],
     insertions: [],
     defaultEntry: undefined,
@@ -196,10 +151,10 @@ const rewriteModel = Effect.fnUntraced(function* rewriteModel(module: ModelModul
   )
 
   if (modules !== undefined) {
-    const result = yield* bundleModules(module, modules, edits, wrap, guards)
+    const result = yield* bundleModules(module, modules, { edits, insertions: callSites }, wrap, guards)
 
-    if (!result.hasEntry) {
-      return yield* missingEntry(module)
+    if (result.entry !== "found") {
+      return yield* missingEntry(module, result.entry === "conflict")
     }
 
     return new ModelFactory({
@@ -208,8 +163,6 @@ const rewriteModel = Effect.fnUntraced(function* rewriteModel(module: ModelModul
       modules: result.modules,
       entryName,
       entryLocation,
-      insertions: callSites,
-      strippedColumns,
     })
   }
 

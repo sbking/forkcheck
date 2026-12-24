@@ -1,5 +1,16 @@
 import { parse, tokenizer } from "acorn"
-import type { AnyNode, Identifier, Literal, Node, Program, VariableDeclaration } from "acorn"
+import type {
+  AnyNode,
+  Declaration,
+  ExportAllDeclaration,
+  ExportNamedDeclaration,
+  Identifier,
+  ImportDeclaration,
+  Literal,
+  Node,
+  Program,
+  VariableDeclaration,
+} from "acorn"
 import { Effect, Option, Predicate, Schema } from "effect"
 import { getFormattedTokens, transform } from "sucrase"
 import type { Options } from "sucrase"
@@ -16,8 +27,7 @@ import { UnsupportedImportError } from "./unsupported-import-error.ts"
 export interface ModuleRequest {
   readonly specifier: string
   readonly location: SourceLocation
-  readonly names: readonly string[]
-  readonly star: boolean
+  readonly node: ExportAllDeclaration | ExportNamedDeclaration | ImportDeclaration
 }
 
 export interface ModelModule {
@@ -249,7 +259,11 @@ const checkErasable = (source: string, file?: string): ModelSyntaxError | undefi
   return undefined
 }
 
-const stripModel = (source: string, file?: string) => {
+const hashbang = /^#!.*/u
+
+const stripModel = (text: string, file?: string) => {
+  // The compiled module goes inside a function, where a `#!` line is no longer valid.
+  const source = text.replace(hashbang, (line) => " ".repeat(line.length))
   const result = transform(source, { ...stripOptions, sourceMapOptions: { compiledFilename: "model.js" } })
 
   return {
@@ -339,6 +353,10 @@ const usingDeclaration = (node: AnyNode): VariableDeclaration | undefined => {
 
 type ModuleStatement = Program["body"][number]
 
+/** The names that an exported declaration adds to its module. */
+export const declaredNames = (node: Declaration): string[] =>
+  node.type === "VariableDeclaration" ? node.declarations.flatMap(({ id }) => patternNames(id)) : [node.id.name]
+
 const declaredExports = (node: ModuleStatement): string[] => {
   if (node.type === "ExportDefaultDeclaration") {
     return ["default"]
@@ -352,44 +370,17 @@ const declaredExports = (node: ModuleStatement): string[] => {
     return []
   }
 
-  const { declaration } = node
-
-  if (declaration === undefined || declaration === null) {
-    return node.specifiers.map(({ exported }) => exportedName(exported))
-  }
-
-  return declaration.type === "VariableDeclaration"
-    ? declaration.declarations.flatMap(({ id }) => patternNames(id))
-    : [declaration.id.name]
+  return node.declaration
+    ? declaredNames(node.declaration)
+    : node.specifiers.map(({ exported }) => exportedName(exported))
 }
 
-const moduleRequest = (node: ModuleStatement, module: ModelModule): ModuleRequest | undefined => {
-  const location = locationOf(node, module)
-
-  if (node.type === "ExportAllDeclaration") {
-    return { specifier: String(node.source.value), location, names: [], star: !node.exported }
-  }
-
-  if (node.type === "ImportDeclaration") {
-    const names = node.specifiers.flatMap((binding) => {
-      if (binding.type === "ImportSpecifier") {
-        return [exportedName(binding.imported)]
-      }
-
-      return binding.type === "ImportDefaultSpecifier" ? ["default"] : []
-    })
-
-    return { specifier: String(node.source.value), location, names, star: false }
-  }
-
-  if (node.type === "ExportNamedDeclaration" && node.source) {
-    const names = node.specifiers.map(({ local }) => exportedName(local))
-
-    return { specifier: String(node.source.value), location, names, star: false }
-  }
-
-  return undefined
-}
+const moduleRequest = (node: ModuleStatement, module: ModelModule): ModuleRequest | undefined =>
+  node.type === "ExportAllDeclaration" ||
+  node.type === "ImportDeclaration" ||
+  (node.type === "ExportNamedDeclaration" && node.source)
+    ? { specifier: String(node.source?.value), location: locationOf(node, module), node }
+    : undefined
 
 const isInlineTypeOnly = (node: ModuleStatement, module: ModelModule, source: string): boolean => {
   if (

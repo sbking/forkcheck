@@ -10,9 +10,42 @@ const ModuleMap = Schema.Struct({
   lines: Schema.Int,
   columns: Schema.Array(StrippedColumn),
   strippedColumns: Schema.Array(StrippedColumn),
+  insertions: Schema.Array(CallSiteInsertion),
 })
 
 export type ModuleSourceMap = typeof ModuleMap.Type
+
+/** Takes a compiled column back past the text ForkCheck added, and then past the types it removed. */
+const originalColumn = (
+  insertions: readonly CallSiteInsertion[],
+  strippedColumns: readonly StrippedColumn[],
+  line: number,
+  column: number
+): number => {
+  let shift = 0
+  let insertedAt: number | undefined
+
+  for (const insertion of insertions) {
+    if (insertion.line !== line) {
+      continue
+    }
+
+    const at = insertion.column + shift
+
+    if (column < at) {
+      break
+    }
+
+    if (column < at + insertion.length) {
+      insertedAt = insertion.column
+      break
+    }
+
+    shift += insertion.length
+  }
+
+  return strippedToOriginal(strippedColumns, line, insertedAt ?? column - shift)
+}
 
 export class ModelFactory extends Schema.Class<ModelFactory, { readonly brand: unique symbol }>(
   "forkcheck/ModelFactory"
@@ -26,29 +59,7 @@ export class ModelFactory extends Schema.Class<ModelFactory, { readonly brand: u
   modules: Schema.optionalKey(Schema.Array(ModuleMap)),
 }) {
   originalColumn(line: number, column: number): number {
-    let shift = 0
-    let insertedAt: number | undefined
-
-    for (const insertion of this.insertions ?? []) {
-      if (insertion.line !== line) {
-        continue
-      }
-
-      const at = insertion.column + shift
-
-      if (column < at) {
-        break
-      }
-
-      if (column < at + insertion.length) {
-        insertedAt = insertion.column
-        break
-      }
-
-      shift += insertion.length
-    }
-
-    return strippedToOriginal(this.strippedColumns ?? [], line, insertedAt ?? column - shift)
+    return originalColumn(this.insertions ?? [], this.strippedColumns ?? [], line, column)
   }
 
   originalLocation(factoryLine: number, column: number): SourceLocation | undefined {
@@ -65,10 +76,7 @@ export class ModelFactory extends Schema.Class<ModelFactory, { readonly brand: u
       return {
         file: module.file,
         line,
-        column:
-          module.offset === this.lineOffset
-            ? this.originalColumn(line, mapped)
-            : strippedToOriginal(module.strippedColumns, line, mapped),
+        column: originalColumn(module.insertions, module.strippedColumns, line, mapped),
       }
     }
 

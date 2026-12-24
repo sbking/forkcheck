@@ -115,6 +115,7 @@ The VM differs from JavaScript in ways that can change a verdict:
 - A `then` getter is read in a later Promise job, not when the object is handed over. Use an ordinary `then` method.
 - `Promise.race([])` rejects, where JavaScript waits forever. Don't race an empty list.
 - Two actors that pause inside `for...of` over one shared built-in iterator, such as `list.values()`, can both get the same item. Share an array and an index, or call `next()`.
+- `{ __proto__: base }` adds an ordinary property, where JavaScript sets the prototype. Use `Object.create(base)`.
 
 Objects cannot contain circular references, including two objects pointing to each other. Use IDs for back references.
 

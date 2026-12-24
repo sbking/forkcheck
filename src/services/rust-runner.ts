@@ -290,7 +290,7 @@ export class RustRunner extends Context.Service<
               .join(" ")
 
             // Any output shows that the runner started, so its failure belongs to this search.
-            return yield* stdout !== "" || (yield* canRun)
+            return yield* stdout !== "" || stderr.trim() !== "" || (yield* canRun)
               ? new RustRunnerError({ reason: "TransportFailed", message: `Rust runner stopped. ${message}`, cause })
               : new RustRunnerError({ reason: "SpawnFailed", message: `Can't run ${binary}. ${message}`, cause })
           }

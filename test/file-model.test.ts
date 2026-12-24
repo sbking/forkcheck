@@ -266,6 +266,192 @@ layer(ForkCheckNodeLayer)("file model modules", (it) => {
     }).pipe(Effect.scoped)
   )
 
+  for (const [name, expected, files] of [
+    [
+      "lists a namespace's names in JavaScript's order",
+      "Z,a,default,z",
+      {
+        "main.ts": 'import * as ns from "./a"\nconst got = Object.keys(ns)',
+        "a.ts": "export default 1\nexport const z = 1, a = 2\nexport let Z = 3",
+      },
+    ],
+    [
+      "orders names from a barrel",
+      "a,b,z",
+      {
+        "main.ts": 'import * as ns from "./a"\nconst got = Object.keys(ns)',
+        "a.ts": 'export * from "./b"\nexport { b } from "./c"\nexport const a = 2',
+        "b.ts": "export const z = 1",
+        "c.ts": "export const b = 1",
+      },
+    ],
+    [
+      "sees a default function and class change",
+      "1,2,1,2",
+      {
+        "main.ts":
+          'import f, { set } from "./a"\nimport K, { swap } from "./b"\nconst got = [f(), (set(), f()), K.n, (swap(), K.n)]',
+        "a.ts": "export default function f() { return 1 }\nexport const set = () => { (f as any) = () => 2 }",
+        "b.ts": "export default class K { static n = 1 }\nexport const swap = () => { (K as any) = { n: 2 } }",
+      },
+    ],
+    [
+      "keeps the value of a default expression",
+      "1,2",
+      {
+        "main.ts": 'import first, { a } from "./a"\nconst got = [first, a]',
+        "a.ts": "export let a = 1\nexport default a\na = 2",
+      },
+    ],
+    [
+      "calls a function through a star export in a cycle",
+      "2",
+      {
+        "main.ts": 'import { get } from "./a"\nconst got = [get()]',
+        "a.ts": 'export * from "./b"\nexport const a = 2',
+        "b.ts": 'import { a } from "./a"\nexport function get() { return a }',
+      },
+    ],
+    [
+      "declares functions before any module in a cycle runs",
+      "early",
+      {
+        "main.ts": 'import { got } from "./a"',
+        "a.ts": 'import { value } from "./b"\nexport function name() { return "early" }\nexport const got = [value]',
+        "b.ts": 'import { name } from "./a"\nexport const value = name()',
+      },
+    ],
+    [
+      "loads an import before the statements above it",
+      "2",
+      { "main.ts": 'const got = [read()]\nimport { read } from "./a"', "a.ts": "export const read = () => 2" },
+    ],
+    [
+      "accepts a first line that starts with #!",
+      "1",
+      {
+        "main.ts": '#!/usr/bin/env node\nimport { a } from "./a"\nconst got = a',
+        "a.ts": "#!/usr/bin/env node\nexport const a: number = 1",
+      },
+    ],
+    [
+      "keeps the variable of a default generator",
+      "2",
+      {
+        "main.ts": 'import { read } from "./a"\nconst got = [read()]',
+        "a.ts": "export default function* f() { yield 2 }\nexport const read = () => f().next().value",
+      },
+    ],
+    [
+      "names an anonymous default as JavaScript does",
+      "default,default,default",
+      {
+        "main.ts":
+          'import a from "./a"\nimport b from "./b"\nimport c from "./c"\nconst got = [a.name, b.name, c.name]',
+        "a.ts": "export default function () {}",
+        "b.ts": "export default (() => 1)",
+        "c.ts": "export default class {}",
+      },
+    ],
+    [
+      "refuses to assign to an import",
+      "TypeError,TypeError,1",
+      {
+        "main.ts": [
+          'import * as ns from "./a"',
+          'import { a } from "./a"',
+          "const attempt = (run: () => void) => { try { run(); return 0 } catch (error: any) { return error.name } }",
+          "const got = [attempt(() => { (ns as any) = 1 }), attempt(() => { (a as any) = 2 }), a]",
+        ].join("\n"),
+        "a.ts": "export let a = 1",
+      },
+    ],
+  ] as const) {
+    it.effect(name, () =>
+      Effect.gen(function* linkedAsInJavaScript() {
+        const { write, engine } = yield* project
+        for (const [file, source] of Object.entries(files)) yield* write(file, source)
+        const file = yield* write(
+          "main.ts",
+          `${files["main.ts"]}\nexport default (check: any) => check.assert(String(got) === "${expected}", String(got))`
+        )
+        for (const vm of vms) {
+          const result = yield* engine.checkFile(file, { vm })
+          assert.strictEqual(result.status, "PASS", `${vm}: ${result.counterexamples[0]?.message}`)
+        }
+      }).pipe(Effect.scoped)
+    )
+  }
+
+  it.effect("runs the default function the entry holds after its module ran", () =>
+    Effect.gen(function* reassignedEntry() {
+      const { write, engine } = yield* project
+      yield* write("empty.ts", "export {}")
+      const file = yield* write(
+        "main.ts",
+        'import "./empty"\nexport default function model(c: any) {}\n(model as any) = (c: any) => c.assert(false, "bad")'
+      )
+      for (const vm of vms) {
+        const result = yield* engine.checkFile(file, { vm })
+        assert.strictEqual(result.counterexamples[0]?.message, "bad", vm)
+      }
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("exports neither of two variables that star exports supply under one name", () =>
+    Effect.gen(function* conflictingStars() {
+      const { write, engine } = yield* project
+      yield* write("a.ts", "export function model() {}\nexport const own = 1")
+      yield* write("b.ts", 'export function model(c: any) { c.assert(false, "bad") }')
+      const main = yield* write("main.ts", 'export * from "./a"\nexport * from "./b"')
+      const entry = yield* Effect.flip(engine.checkFile(main))
+      assert.strictEqual(entry._tag, "MissingModelExportError")
+      assert.include(entry.message, "More than one `export *` supplies `model`")
+
+      const file = yield* write("use.ts", 'const x: number = 1; import { model } from "./main"\nexport default model')
+      const named = yield* Effect.flip(engine.checkFile(file))
+      assert.instanceOf(named, UnsupportedImportError)
+      assert.include(named.message, 'gets "model" from more than one `export *`')
+      assert.deepStrictEqual(named.location, { file, line: 1, column: 21 })
+
+      yield* write(
+        "use.ts",
+        'import * as ns from "./main"\nexport default (c: any) => c.assert(!("model" in ns), "has it")'
+      )
+      assert.strictEqual((yield* engine.checkFile(file)).status, "PASS")
+
+      // The same variable by two routes is no conflict, and a name of its own wins.
+      yield* write("b.ts", 'export * from "./a"\nexport const other = 1')
+      assert.strictEqual((yield* engine.checkFile(main)).status, "PASS")
+      yield* write("b.ts", 'export function model(c: any) { c.assert(false, "bad") }')
+      yield* write("main.ts", 'export * from "./b"\nexport * from "./a"\nexport { model } from "./b"')
+      assert.strictEqual((yield* engine.checkFile(main)).counterexamples[0]?.message, "bad")
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("points at the source beside a default export that needed a name", () =>
+    Effect.gen(function* defaultLocations() {
+      const { write, engine } = yield* project
+      const file = yield* write("main.ts", 'import run from "./helper"\nexport default () => run(1)')
+      for (const source of [
+        "const n: any = {}; export default function (a: number) { return n.b.c }",
+        "const n: any = {}; export default (a: number) => n.b.c",
+        "const n: any = {}; export default ((a: number) => { const x = 1; return n.b.c }); export const z = 1",
+      ]) {
+        const helper = yield* write("helper.ts", source)
+        for (const vm of vms) {
+          const error = yield* Effect.flip(engine.checkFile(file, { vm }))
+          assert.instanceOf(error, GuestExecutionError, source)
+          assert.deepStrictEqual(
+            error.modelLocation,
+            { file: helper, line: 1, column: source.indexOf("n.b.c") },
+            source
+          )
+        }
+      }
+    }).pipe(Effect.scoped)
+  )
+
   it.effect("never resolves a trailing slash to a file", () =>
     Effect.gen(function* trailingSlash() {
       const { write, engine } = yield* project

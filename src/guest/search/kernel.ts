@@ -122,9 +122,12 @@ interface SiteGuards {
 // ForkScript materializes unsupported operations as ordinary JS errors inside
 // catch blocks. Re-throw its diagnostics to preserve the VM kind and location.
 function unsupportedOperation(error: unknown): boolean {
-  if (!(error instanceof SyntaxError || error instanceof TypeError || error instanceof RangeError)) return false
+  if (!(error instanceof SyntaxError || error instanceof TypeError || error instanceof RangeError || error instanceof ReferenceError)) return false
   const text = Object.getOwnPropertyDescriptor(error, "message")?.value
   if (typeof text !== "string") return false
+  // This is either a global the VM lacks, such as Proxy, or a misspelled name. Neither is a bug the search found.
+  // Reading a variable before its declaration has another message and stays a counterexample.
+  if (error instanceof ReferenceError) return text.startsWith("Unknown identifier '")
   if (error instanceof SyntaxError) {
     return text === "Class static blocks are not supported. Assign static fields instead." ||
       text === "Private class members (#name) are not supported. Use a regular property instead." ||
@@ -137,6 +140,7 @@ function unsupportedOperation(error: unknown): boolean {
     return text === "Maximum call stack size exceeded" || (text.startsWith('The "') && text.endsWith('" encoding is not supported; only UTF-8 is.'))
   }
   return /^(Array( assignment|\.(push|unshift|fill|splice))|Object( assignment|\.assign)) result contains a circular value\.$/.test(text) ||
+    /^(Object\.setPrototypeOf|Symbol\.(for|keyFor)|Error\.captureStackTrace) is not a function\.$/.test(text) ||
     text === "The Function constructor is not supported; write the function inline." ||
     text === "Classes extending null are not supported." ||
     text === "Resizable ArrayBuffers (maxByteLength) are not supported." ||
