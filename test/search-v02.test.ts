@@ -92,7 +92,7 @@ for (const vm of vms) {
       assert.equal(run.metrics.dedupPruned, 4950)
       const broken = diamond.replace("step++", 'step++; c.assert(ones !== 3, "three ones")')
       assert.equal((await checkSource(broken, { vm })).status, "COUNTEREXAMPLE")
-    }, 30000)
+    })
 
     it("distinguishes all 243 actor states and reproduces a stale read", async () => {
       const fixed = await checkSource(actors(false), { vm })

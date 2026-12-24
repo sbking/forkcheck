@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.3 - 2026-12-24
 
 - A model could pass when cleanup hid a pending return, throw, break or continue, or when a choice hid an earlier operand or a different list of options.
 - Generator helpers, circular imports back to the model and a second join after a worker threw could hide failures.
