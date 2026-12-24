@@ -336,27 +336,29 @@ layer(ForkCheckNodeLayer)("file model modules", (it) => {
     ],
     [
       "gives string enum members the values TypeScript does",
-      '[["Open","Open"],["Legacy","Open"],["Old","Open"],["x-y","ab"],["T","tab"]] [["A","Open"],["B","k"],["C","k1"]]',
+      '[["Open","Open"],["Legacy","Open"],["Old","Open"],["x-y","ab"],["T","tab"]] [["A","Open"],["B","k"],["C","k1"],["D","E-1"],["E","kx"]]',
       {
         "main.ts":
           'import { State, Other } from "./a"\nconst got = [State, Other].map((e) => JSON.stringify(Object.entries(e))).join(" ")',
         "a.ts": [
-          'import { k } from "./b"',
+          'const k = "k", open: any = "x"',
           'export enum State { Open = "Open", Legacy = Open, Old = State.Legacy, "x-y" = "a" + "b", T = `t${"ab"}` }',
-          'export enum Other { A = State.Open, B = k, C = B + "1" }',
+          'export enum Other { A = State.Open, B = k, C = B + "1", D = "E" + -1, E = k + open }',
         ].join("\n"),
-        "b.ts": 'export const k = "k"',
       },
     ],
     [
       "keeps the reverse names of numeric enums and the members TypeScript can't type",
-      "A,1,B,2,true,x,F",
+      "A,1,B,2,true,x,F,open,F,cast,H",
       {
         "main.ts": [
           'import "./a"',
           'enum N { A = 1, B, C = A | B, D = "d", E = -1 }',
+          `const json = JSON.parse('"open"'), cast: any = "cast"`,
           'enum Untyped { F = "x" as any }',
+          "enum Loaded { F = json, H = cast }",
           "const got = [N[1], N.A, N[2], N.B, N[N.E] === 'E' && !('d' in N), Untyped.F, Untyped['x' as any]]",
+          "got.push(Loaded.F, Loaded['open' as any], Loaded.H, Loaded['cast' as any])",
         ].join("\n"),
         "a.ts": "export {}",
       },
@@ -533,6 +535,20 @@ layer(ForkCheckNodeLayer)("file model modules", (it) => {
           assert.strictEqual(result.counterexamples[0]?.message, "bad", `${vm}: ${reexport}`)
         }
       }
+    }).pipe(Effect.scoped)
+  )
+
+  it.effect("refuses an enum member whose string comes from another file", () =>
+    Effect.gen(function* importedEnumString() {
+      const { write, engine } = yield* project
+      const model = (name: string) =>
+        `import { ${name} } from "./a"\nenum E { A = ${name} }\nexport default (c: any) => c.assert(E[2] === "A", "no")`
+      yield* write("a.ts", 'export const text = "text", two = 2')
+      const refused = yield* write("main.ts", model("text"))
+      const error = yield* Effect.flip(engine.checkFile(refused))
+      assert.include(error.message, "Write its string in the enum")
+      const number = yield* write("number.ts", model("two"))
+      assert.strictEqual((yield* engine.checkFile(number)).status, "PASS")
     }).pipe(Effect.scoped)
   )
 

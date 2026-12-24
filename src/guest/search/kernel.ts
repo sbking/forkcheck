@@ -138,12 +138,14 @@ const vmLimits = [
   / result contains a circular value\.$/,
   // ForkScript refuses to convert functions and Promises, where JavaScript makes a string or NaN of them.
   /^(String\.\w+ expects argument \d+ to be a data value|(Unary|Binary) operators require data values|'(\+\+|--)' requires a data value|Object\.groupBy callback must return a data value, .*)\.$/,
-  /^(This value is an|[\w.() ]+ received an|Array\.from expects .*, received an) un-awaited Promise\b/,
+  // Using a Promise as a value says "This value is an un-awaited Promise" and stays a counterexample. It's a mistake.
+  /^([\w.() ]+ received an|Array\.from expects .*, received an) un-awaited Promise\b/,
+  /^ForkCheck can't tell how TypeScript compiles the enum member /,
   /^(Array\.from expects an iterable or array-like value|Object\.assign expects a data object or array target), received a (number|string|boolean|bigint|symbol)\.$/,
   /^Invalid value used .*: a symbol cannot be held weakly\.$/,
   // A static method ForkScript lacks, or a misspelled one. The model's own objects have other names. The period is
   // missing if the TypeScript VM asked a JavaScript engine that lacks the method too.
-  /^(Array|ArrayBuffer|BigInt|Boolean|DataView|Date|Error|Function|Iterator|JSON|Map|Math|Number|Object|Promise|RegExp|Set|String|Symbol|URL|WeakMap|WeakSet|crypto)(\.prototype)?\.\w+ is not a function\.?$/
+  /^(Array|ArrayBuffer|BigInt|Boolean|DataView|Date|Error|Function|Iterator|JSON|Map|Math|Number|Object|Promise|RegExp|Set|String|Symbol|URL|WeakMap|WeakSet|crypto|(Big)?(Int|Uint|Float)\d+(Clamped)?Array)(\.prototype)?\.\w+ is not a function\.?$/
 ]
 
 // ForkScript materializes unsupported operations as ordinary JS errors inside
