@@ -363,7 +363,7 @@ layer(ForkCheckNodeLayer)("file model modules", (it) => {
     ],
     [
       "passes no `this` to an imported function",
-      "false,false,false,false,true",
+      "false,false,false,false,true,case",
       {
         "main.ts": [
           'import { bare } from "./a"',
@@ -372,6 +372,7 @@ layer(ForkCheckNodeLayer)("file model modules", (it) => {
           "got.push(bare(), bare?.(), bare`text`)",
           "if (got) got.push(bare?.())",
           "{ const bare = () => true; got.push(bare?.()) }",
+          "switch (false) { case bare?.(): bare?.(); got.push('case') }",
         ].join("\n"),
         "a.ts": "export function bare(this: any, ..._: any[]) { return this !== undefined }",
       },

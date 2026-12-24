@@ -51,8 +51,13 @@ const detachCalls = ({ js, program }: ModelModule): Edits => {
       insert(callee.end, ")")
     }
     const children = childrenOf(node)
-    const list = node.type === "Program" || node.type === "BlockStatement" || node.type === "SwitchCase"
-    const inner = list ? new Set(children.map(({ start }) => start)) : statements
+    const list =
+      node.type === "Program" || node.type === "BlockStatement"
+        ? node.body
+        : node.type === "SwitchCase"
+          ? node.consequent
+          : undefined
+    const inner = list ? new Set(list.map(({ start }) => start)) : statements
     for (const child of children) visit(child, inner)
   }
   if (imported.size > 0) visit(program, new Set())
