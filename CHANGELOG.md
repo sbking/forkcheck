@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.3 - 2026-12-24
+## 0.2.3 - 2026-12-25
 
 **Some models could pass when they should fail.** Re-run models that use `stateKey`, `using`, imports between files, string enums with aliases, or a replaced `check` method.
 
