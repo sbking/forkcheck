@@ -167,8 +167,19 @@ layer(NodeServices.layer)("Rust runner process boundary", (it) => {
       const fs = yield* FileSystem.FileSystem
       const file = yield* executable("exit 0")
 
-      for (const contents of ["", "\u0000\u0001\u0002 not a program"]) {
-        yield* fs.writeFileString(file, contents)
+      const node = yield* fs.readFile(process.execPath)
+      const foreign = node.slice(0, 4096)
+      foreign.fill(0xff, 4)
+
+      const damaged = [
+        "",
+        "\u0000\u0001\u0002 not a program",
+        // A shell would run this and report success.
+        `printf '{"ok":true,"value":1}'`,
+      ].map((contents) => new TextEncoder().encode(contents))
+
+      for (const contents of [...damaged, foreign]) {
+        yield* fs.writeFile(file, contents)
         const error = yield* failureOf(file)
         assert.instanceOf(error, RustRunnerError)
         assert.strictEqual(error.reason, "SpawnFailed")

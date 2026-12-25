@@ -97,6 +97,29 @@ const resolveBinary = Effect.gen(function* resolveBinary() {
 const unreadableBinary = (binary: string, cause: Error) =>
   new RustRunnerError({ reason: "UnreadableBinary", message: `Can't run ${binary}: ${cause.message}`, cause })
 
+const HEADER_BYTES = 20
+
+// ELF e_machine values for the processors that have a packaged runner.
+const elfMachines: Partial<Record<string, number>> = { x64: 62, arm64: 183 }
+
+// Linux runs an executable it doesn't recognize as a shell script, so a damaged runner would appear to start.
+const isLinuxProgram = (header: Uint8Array, arch: string) => {
+  const [first, second, third, fourth] = header
+
+  if (first === 0x23 && second === 0x21) {
+    return true
+  }
+
+  if (header.length < HEADER_BYTES || first !== 0x7f || second !== 0x45 || third !== 0x4c || fourth !== 0x46) {
+    return false
+  }
+
+  const machine = elfMachines[arch]
+  const littleEndian = header[5] === 1
+
+  return machine === undefined || new DataView(header.buffer, header.byteOffset).getUint16(18, littleEndian) === machine
+}
+
 const checkBinary = Effect.fn("RustRunner.checkBinary")(function* checkBinary(
   fs: FileSystem.FileSystem,
   binary: string
@@ -130,7 +153,28 @@ const checkBinary = Effect.fn("RustRunner.checkBinary")(function* checkBinary(
     })
   }
 
-  return yield* fs.access(binary, { readable: true }).pipe(Effect.mapError((cause) => unreadableBinary(binary, cause)))
+  yield* fs.access(binary, { readable: true }).pipe(Effect.mapError((cause) => unreadableBinary(binary, cause)))
+
+  if (process.platform === "linux") {
+    const header = yield* fs.open(binary).pipe(
+      Effect.flatMap((file) => file.readAlloc(HEADER_BYTES)),
+      Effect.scoped,
+      Effect.mapError((cause) => unreadableBinary(binary, cause))
+    )
+
+    if (
+      !isLinuxProgram(
+        Option.getOrElse(header, () => new Uint8Array()),
+        process.arch
+      )
+    ) {
+      return yield* new RustRunnerError({
+        reason: "SpawnFailed",
+        message: `Can't start ${binary}: it isn't a program for this system (${process.platform} ${process.arch})`,
+        cause: { header },
+      })
+    }
+  }
 })
 
 // What the Linux program loader prints, on glibc and musl, when it can't start a program.
